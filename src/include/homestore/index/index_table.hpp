@@ -665,6 +665,8 @@ protected:
         LOGTRACEMOD(wbcache, "New root node created {}", new_root->to_string());
         on_root_changed(new_root, cp_ctx);
         this->set_root_node_info(BtreeLinkInfo{new_root->node_id(), new_root->link_version()});
+        this->m_btree_depth = new_root->level();
+        COUNTER_INCREMENT(this->m_metrics, btree_depth, 1);
     }
 
     //
