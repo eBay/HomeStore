@@ -440,6 +440,14 @@ TYPED_TEST(NodeTest, Update) {
     this->validate_get_all();
 }
 
+// An update replaces the entry, so updating a key more often than the node has prefix slots must keep working
+TYPED_TEST(NodeTest, RepeatedUpdate) {
+    this->put(1, btree_put_type::INSERT);
+    for (uint32_t i{0}; i < 1000; ++i) {
+        this->update(1);
+    }
+}
+
 TYPED_TEST(NodeTest, RandomInsertRemoveUpdate) {
     uint32_t num_inserted{0};
     while (this->has_room()) {
