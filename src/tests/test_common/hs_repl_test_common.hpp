@@ -21,6 +21,7 @@
 
 #include <mutex>
 #include <condition_variable>
+#include <array>
 #include <map>
 #include <set>
 #include <boost/process.hpp>
@@ -104,6 +105,7 @@ protected:
         uint32_t verify_start_count_{0};
         uint32_t cleanup_start_count_{0};
         uint64_t test_dataset_size_{0};
+        std::array< uint64_t, 16 > replica_values_{};
 
         void sync_for_member_start(uint32_t num_members = 0) {
             sync_for(registered_count_, repl_test_phase_t::MEMBER_START, num_members);
@@ -415,6 +417,11 @@ public:
     void sync_for_cleanup_start(uint32_t num_members = 0) { ipc_data_->sync_for_cleanup_start(num_members); }
     void sync_dataset_size(uint64_t dataset_size) { ipc_data_->test_dataset_size_ = dataset_size; }
     uint64_t dataset_size() const { return ipc_data_->test_dataset_size_; }
+    void publish_value(uint64_t value) {
+        RELEASE_ASSERT_LT(replica_num_, ipc_data_->replica_values_.size(), "Too many replicas to publish values");
+        ipc_data_->replica_values_[replica_num_] = value;
+    }
+    uint64_t published_value(uint16_t replica) const { return ipc_data_->replica_values_.at(replica); }
 
     void exclusive_replica(std::function< void() > const& f) {
         std::unique_lock< bip::interprocess_mutex > lg(ipc_data_->exec_mtx_);

@@ -31,6 +31,11 @@ protected:
 
 class RaftReplDevTest : public RaftReplDevTestBase {
 protected:
+    std::vector< uint64_t > leave_uncommitted_proposals_on_leader(uint64_t count);
+    void propose_marker_and_wait(uint64_t marker);
+    bool has_marker(shared< TestReplicatedDB > const& db, uint64_t marker);
+
+protected:
 #ifdef _PRERELEASE
     class AppendBatchTracker {
     public:
@@ -181,6 +186,251 @@ TEST_F(RaftReplDevTest, Write_Restart_Write) {
 
     LOGINFO("Validate all data written (including pre-restart data) by reading them");
     this->validate_data();
+    g_helper->sync_for_cleanup_start();
+}
+
+TEST_F(RaftReplDevTest, Propose_On_Leader) {
+    g_helper->sync_for_test_start();
+    constexpr uint64_t num_entries = 10;
+    auto db = pick_one_db();
+    run_on_leader(db, [this, db] {
+        TestReplicatedDB::app_ctrl_header hdr{.key_id = new_app_ctrl_key()};
+        auto const caller = std::this_thread::get_id();
+        auto const resumed_on = sisl::async::sync_get([&]() -> sisl::async::task< std::thread::id > {
+            auto const r = co_await db->device()->propose(sisl::blob{uintptr_cast(&hdr), sizeof(hdr)});
+            EXPECT_TRUE(r.has_value()) << r.error().message();
+            co_return std::this_thread::get_id();
+        }());
+        ASSERT_EQ(resumed_on, caller) << "propose() resumed its awaiter on a NuRaft thread";
+
+        for (uint64_t i{1}; i < num_entries; ++i) {
+            auto const r = propose_app_ctrl(new_app_ctrl_key(), db);
+            ASSERT_TRUE(r.has_value()) << r.error().message();
+        }
+    });
+    wait_for_app_ctrl_commits(num_entries);
+    verify_app_ctrl_same_on_all_replicas();
+    g_helper->sync_for_cleanup_start();
+}
+
+TEST_F(RaftReplDevTest, Propose_On_Follower_Not_Leader) {
+    g_helper->sync_for_test_start();
+    auto db = pick_one_db();
+    if (wait_and_get_leader_id() != g_helper->my_replica_id()) {
+        auto const r = propose_app_ctrl(new_app_ctrl_key(), db);
+        ASSERT_FALSE(r.has_value());
+        ASSERT_EQ(r.error(), make_error_condition(ReplServiceError::NOT_LEADER));
+    }
+    g_helper->sync_for_verify_start();
+
+    // Commits after anything a follower could have appended, so a count of one proves the followers appended nothing.
+    run_on_leader(db, [this, db] { ASSERT_TRUE(propose_app_ctrl(new_app_ctrl_key(), db).has_value()); });
+    wait_for_app_ctrl_commits(1);
+    verify_app_ctrl_same_on_all_replicas();
+    g_helper->sync_for_cleanup_start();
+}
+
+// Every proposal from one leader in one term has repl_key{leader, term, dsn=0}, and so does the first data write of a
+// new group, so concurrent proposals overlapping that write share its key.
+TEST_F(RaftReplDevTest, Propose_Mixed_With_Data_Writes) {
+    g_helper->sync_for_test_start();
+    constexpr uint64_t num_proposers = 4;
+    constexpr uint64_t proposals_per_thread = 5;
+    auto db = pick_one_db();
+    std::vector< std::thread > proposers;
+    run_on_leader(db, [this, db, &proposers] {
+        for (uint64_t t{0}; t < num_proposers; ++t) {
+            proposers.emplace_back([this, db] {
+                for (uint64_t i{0}; i < proposals_per_thread; ++i) {
+                    auto const r = propose_app_ctrl(new_app_ctrl_key(), db);
+                    EXPECT_TRUE(r.has_value()) << r.error().message();
+                }
+            });
+        }
+    });
+    this->write_on_leader(SISL_OPTIONS["num_io"].as< uint64_t >(), true /* wait_for_commit */);
+    for (auto& t : proposers) {
+        t.join();
+    }
+    wait_for_app_ctrl_commits(num_proposers * proposals_per_thread);
+
+    g_helper->sync_for_verify_start();
+    this->validate_data();
+    verify_app_ctrl_same_on_all_replicas();
+    g_helper->sync_for_cleanup_start();
+}
+
+TEST_F(RaftReplDevTest, Propose_Restart_Replay) {
+    g_helper->sync_for_test_start();
+#ifdef _PRERELEASE
+    // Keeps every entry above the checkpoint, so the full restart below must replay all of them.
+    g_helper->set_basic_flip("raft_repl_dev_skip_cp_flush", std::numeric_limits< int >::max());
+#endif
+    constexpr uint64_t per_phase = 10;
+    auto db = pick_one_db();
+    auto propose_n = [this](shared< TestReplicatedDB > db) {
+        for (uint64_t i{0}; i < per_phase; ++i) {
+            auto const r = propose_app_ctrl(new_app_ctrl_key(), db);
+            EXPECT_TRUE(r.has_value()) << r.error().message();
+        }
+    };
+
+    run_on_leader(db, [&] { propose_n(db); });
+    wait_for_app_ctrl_commits(per_phase);
+    g_helper->sync_for_verify_start();
+
+    LOGINFO("Restart a follower while the leader keeps proposing, leaving entries in its log it has not committed");
+    auto const replicas = SISL_OPTIONS["replicas"].as< uint32_t >();
+    uint16_t const follower = (g_helper->member_id(wait_and_get_leader_id()) + 1) % replicas;
+    std::thread proposer;
+    run_on_leader(db, [&] { proposer = std::thread([&] { propose_n(db); }); });
+    this->restart_replica(follower);
+    if (proposer.joinable()) { proposer.join(); }
+    wait_for_app_ctrl_commits(2 * per_phase);
+    verify_app_ctrl_same_on_all_replicas();
+
+    LOGINFO("Restart all replicas; replay must deliver every entry at its original lsn");
+    [[maybe_unused]] auto const committed_before_restart = db->app_ctrl_lsns();
+    g_helper->restart();
+    g_helper->sync_for_test_start();
+    this->assign_leader(0);
+    run_on_leader(db, [&] { propose_n(db); });
+    wait_for_app_ctrl_commits(3 * per_phase);
+#ifdef _PRERELEASE
+    for (auto const lsn : committed_before_restart) {
+        EXPECT_TRUE(db->app_ctrl_delivered_this_boot(lsn)) << "committed lsn=" << lsn << " was not replayed";
+    }
+    g_helper->remove_flip("raft_repl_dev_skip_cp_flush");
+#endif
+    verify_app_ctrl_same_on_all_replicas();
+    g_helper->sync_for_cleanup_start();
+}
+
+// Leaves several proposals of one term uncommitted in the leader's log, while both followers are down. Returns their
+// keys on replica 0; every replica must call it.
+std::vector< uint64_t > RaftReplDevTest::leave_uncommitted_proposals_on_leader(uint64_t count) {
+    LOGINFO("Shut down both followers so the leader's next proposals cannot commit");
+    if (g_helper->replica_num() != 0) { g_helper->shutdown(); }
+    g_helper->sync_for_verify_start();
+
+    std::vector< uint64_t > keys;
+    if (g_helper->replica_num() == 0) {
+        auto rd = pick_one_db()->device();
+        for (uint64_t i{0}; i < count; ++i) {
+            TestReplicatedDB::app_ctrl_header hdr{.key_id = new_app_ctrl_key()};
+            keys.push_back(hdr.key_id);
+            // Appended to the leader's log before propose() returns; without a quorum it never completes.
+            [[maybe_unused]] auto never_awaited = rd->propose(sisl::blob{uintptr_cast(&hdr), sizeof(hdr)});
+        }
+        EXPECT_GE(rd->get_last_append_lsn() - rd->get_last_commit_lsn(), int64_cast(count));
+    }
+    return keys;
+}
+
+static constexpr uint64_t max_marker_attempts = 64;
+
+static uint64_t marker_attempt_key(uint64_t marker, uint64_t replica, uint64_t attempt) {
+    return marker | (replica << 24) | (attempt << 16);
+}
+
+bool RaftReplDevTest::has_marker(shared< TestReplicatedDB > const& db, uint64_t marker) {
+    for (uint64_t r{0}; r < SISL_OPTIONS["replicas"].as< uint32_t >(); ++r) {
+        for (uint64_t a{0}; a < max_marker_attempts; ++a) {
+            if (db->has_app_ctrl_key(marker_attempt_key(marker, r, a))) { return true; }
+        }
+    }
+    return false;
+}
+
+// Leadership can move while replicas decide who proposes, so whoever is leader keeps proposing until one attempt
+// commits. A failed propose() can still commit later, so every attempt uses its own key.
+void RaftReplDevTest::propose_marker_and_wait(uint64_t marker) {
+    wait_for_device();
+    auto db = pick_one_db();
+    test_common::wait_deadline const deadline{"the marker proposal to commit"};
+    uint64_t attempt{0};
+    while (!has_marker(db, marker)) {
+        deadline.check();
+        if (db->device()->is_leader() && attempt < max_marker_attempts) {
+            [[maybe_unused]] auto const r =
+                propose_app_ctrl(marker_attempt_key(marker, g_helper->replica_num(), attempt++), db);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    }
+}
+
+// Uncommitted proposals of one term share repl_key{leader, term, 0}; replaying several of them must not match them to
+// each other.
+TEST_F(RaftReplDevTest, Propose_Uncommitted_Replay) {
+    g_helper->sync_for_test_start();
+    this->assign_leader(0);
+    auto db = pick_one_db();
+    run_on_leader(db, [this, db] { ASSERT_TRUE(propose_app_ctrl(new_app_ctrl_key(), db).has_value()); });
+    wait_for_app_ctrl_commits(1);
+    g_helper->sync_for_verify_start();
+
+    auto const uncommitted = leave_uncommitted_proposals_on_leader(3);
+    if (g_helper->replica_num() == 0) {
+        LOGINFO("Restart the leader with its uncommitted proposals still in the log");
+        g_helper->restart();
+    }
+    g_helper->sync_for_verify_start();
+    if (g_helper->replica_num() != 0) { g_helper->start(); }
+    g_helper->sync_for_test_start();
+
+    // A follower can win the election and overwrite the uncommitted proposals, so each commits or rolls back. Don't
+    // force replica 0 back to leader: its peer clients failed while the followers were down, and NuRaft silently drops
+    // a follower's leadership request on a failed client.
+    wait_for_device(db);
+    propose_marker_and_wait((0xFFFFUL << 48) | 1);
+    if (g_helper->replica_num() == 0) {
+        auto const rolled_back = db->app_ctrl_rolled_back();
+        for (auto const key : uncommitted) {
+            EXPECT_NE(db->has_app_ctrl_key(key), rolled_back.contains(key))
+                << "uncommitted proposal key=" << key << " must either commit or roll back";
+        }
+    }
+    verify_app_ctrl_same_on_all_replicas();
+    g_helper->sync_for_cleanup_start();
+}
+
+TEST_F(RaftReplDevTest, Propose_Rollback) {
+    g_helper->sync_for_test_start();
+    this->assign_leader(0);
+    auto db = pick_one_db();
+    run_on_leader(db, [this, db] { ASSERT_TRUE(propose_app_ctrl(new_app_ctrl_key(), db).has_value()); });
+    wait_for_app_ctrl_commits(1);
+    g_helper->sync_for_verify_start();
+
+    constexpr uint64_t num_uncommitted = 3;
+    auto const uncommitted = leave_uncommitted_proposals_on_leader(num_uncommitted);
+    if (g_helper->replica_num() == 0) { g_helper->shutdown(); }
+    g_helper->sync_for_verify_start();
+
+    LOGINFO("Followers elect a new leader and commit a different entry at the uncommitted proposals' lsns");
+    constexpr uint64_t marker = (0xFFFFUL << 48) | 2;
+    if (g_helper->replica_num() != 0) {
+        g_helper->start();
+        propose_marker_and_wait(marker);
+    }
+    g_helper->sync_for_verify_start();
+
+    if (g_helper->replica_num() == 0) {
+        g_helper->start();
+        wait_for_device(db);
+        test_common::wait_deadline const deadline{"the old leader to catch up with the marker"};
+        while (!has_marker(db, marker)) {
+            deadline.check();
+            std::this_thread::sleep_for(std::chrono::milliseconds{100});
+        }
+        auto const rolled_back = db->app_ctrl_rolled_back();
+        for (auto const key : uncommitted) {
+            EXPECT_TRUE(rolled_back.contains(key)) << "uncommitted proposal key=" << key << " was not rolled back";
+            EXPECT_FALSE(db->has_app_ctrl_key(key)) << "rolled back proposal key=" << key << " was committed";
+        }
+    }
+    g_helper->sync_for_test_start();
+    verify_app_ctrl_same_on_all_replicas();
     g_helper->sync_for_cleanup_start();
 }
 

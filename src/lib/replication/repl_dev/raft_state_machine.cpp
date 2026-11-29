@@ -166,6 +166,12 @@ repl_req_ptr_t RaftStateMachine::localize_journal_entry_finish(nuraft::log_entry
     repl_key rkey{
         .server_id = jentry->server_id, .term = lentry.get_term(), .dsn = jentry->dsn, .traceID = jentry->traceID};
 
+    // Kept out of the repl_key map: every HS_APP_CTRL entry of one leader and term has key {leader, term, 0}, as does
+    // the first data write of a new group.
+    if (jentry->code == journal_type_t::HS_APP_CTRL) {
+        return m_rd.applier_create_app_ctrl_req(rkey, lentry.get_buf_ptr());
+    }
+
     auto rreq = m_rd.repl_key_to_req(rkey);
 
     if ((rreq == nullptr) || (rreq->is_localize_pending())) {

@@ -286,6 +286,7 @@ public:
 
     void async_alloc_write(sisl::blob const& header, sisl::blob const& key, sisl::sg_list const& value,
                            repl_req_ptr_t ctx, io_batch* batch = nullptr, trace_id_t tid = 0) override;
+    async_status propose(sisl::blob const& msg, trace_id_t tid = 0) override;
     sisl::async::task< iomgr::io_result > async_read(multi_blk_id const& blkid, sisl::sg_list& sgs, uint32_t size,
                                                      io_batch* batch = nullptr, trace_id_t tid = 0) override;
     sisl::async::task< iomgr::io_result > async_free_blks(int64_t lsn, multi_blk_id const& blkid,
@@ -357,6 +358,7 @@ public:
     repl_req_ptr_t applier_create_req(repl_key const& rkey, journal_type_t code, sisl::blob const& user_header,
                                       sisl::blob const& key, uint32_t data_size, bool is_data_channel,
                                       int64_t lsn = -1 /*init lsn*/);
+    repl_req_ptr_t applier_create_app_ctrl_req(repl_key const& rkey, raft_buf_ptr_t const& journal_buf);
     sisl::async::task< void > notify_after_data_written(std::vector< repl_req_ptr_t >* rreqs);
     void check_and_fetch_remote_data(std::vector< repl_req_ptr_t > rreqs);
     void cp_flush(CP* cp, cshared< ReplDevCPContext > ctx);

@@ -464,6 +464,13 @@ TEST_F(SoloReplDevTest, TestHeaderOnly) {
     this->m_task_waiter.start([this]() { this->restart(); }).get();
 }
 
+TEST_F(SoloReplDevTest, Propose_Not_Implemented) {
+    uint64_t key{1};
+    auto const r = sisl::async::sync_get(repl_dev1()->propose(sisl::blob{uintptr_cast(&key), sizeof(key)}));
+    ASSERT_FALSE(r.has_value());
+    ASSERT_EQ(r.error(), make_error_condition(ReplServiceError::NOT_IMPLEMENTED));
+}
+
 TEST_F(SoloReplDevTest, TestAsyncWriteJournal) {
     LOGINFO("Step 1: run on worker threads to schedule write for random bytes ranging {}-{}.", 0, 1 * Mi);
     this->m_io_runner.set_task([this]() {

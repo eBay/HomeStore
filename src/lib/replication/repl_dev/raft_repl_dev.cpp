@@ -1058,6 +1058,56 @@ void RaftReplDev::async_alloc_write(sisl::blob const& header, sisl::blob const& 
     }
 }
 
+async_status RaftReplDev::propose(sisl::blob const& msg, trace_id_t tid) {
+    init_req_counter counter(pending_request_num);
+    if (is_stopping()) { return make_async_error<>(ReplServiceError::STOPPING); }
+    {
+        auto const guard = m_stage.access();
+        if (auto const stage = *guard.get(); stage != repl_dev_stage_t::ACTIVE) {
+            RD_LOGW(tid, "Raft channel: Not ready to accept proposals, stage={}", enum_name(stage));
+            return make_async_error<>((stage == repl_dev_stage_t::INIT)          ? ReplServiceError::SERVER_IS_JOINING
+                                          : (stage == repl_dev_stage_t::UNREADY) ? ReplServiceError::UNREADY_STATE
+                                                                                 : ReplServiceError::SERVER_IS_LEAVING);
+        }
+    }
+    if (is_in_quiescence()) { return make_async_error<>(ReplServiceError::QUIESCENCE_STATE); }
+
+    auto buf = nuraft::buffer::alloc(sizeof(repl_journal_entry) + msg.size());
+    auto* jentry = new (buf->data_begin()) repl_journal_entry();
+    jentry->code = journal_type_t::HS_APP_CTRL;
+    jentry->traceID = tid;
+    jentry->server_id = server_id();
+    jentry->dsn = 0;
+    jentry->user_header_size = msg.size();
+    jentry->key_size = 0;
+    jentry->value_size = 0;
+    if (msg.size()) { std::memcpy(uintptr_cast(jentry) + sizeof(repl_journal_entry), msg.cbytes(), msg.size()); }
+
+    auto completion = std::make_shared< sisl::async::value_awaitable< ReplServiceError > >();
+    auto ret = raft_server()->append_entries_ext({buf}, nuraft::raft_server::req_ext_params{});
+    if (!ret) { return make_async_error<>(ReplServiceError::FAILED); }
+
+    // A forwarded result is accepted only when the leader's reply arrives, so success is judged here, not at return.
+    ret->when_ready(nuraft::cmd_result< raft_buf_ptr_t >::handler_type2{[completion, tid, rdev = identify_str()](
+                                                                            nuraft::cmd_result< raft_buf_ptr_t >& r,
+                                                                            nuraft::ptr< std::exception >&) {
+        auto const code = r.get_result_code();
+        auto const err = (code != nuraft::cmd_result_code::OK) ? RaftReplService::to_repl_error(code)
+            : r.get_accepted()                                 ? ReplServiceError::OK
+                                                               : ReplServiceError::FAILED;
+        LOGDEBUGMOD(replication, "[traceID={}] [{}] Raft channel: propose completed, result_code={} accepted={} err={}",
+                    tid, rdev, static_cast< int >(code), r.get_accepted(), err);
+        completion->complete(err);
+    }});
+
+    return [](std::shared_ptr< sisl::async::value_awaitable< ReplServiceError > > completion) -> async_status {
+        if (auto const err = co_await *completion; err != ReplServiceError::OK) {
+            co_return std::unexpected(make_error_condition(err));
+        }
+        co_return ok();
+    }(std::move(completion));
+}
+
 void RaftReplDev::push_data_to_all_followers(repl_req_ptr_t rreq, sisl::sg_list const& data) {
     auto& builder = rreq->create_fb_builder();
 
@@ -1258,6 +1308,14 @@ repl_req_ptr_t RaftReplDev::applier_create_req(repl_key const& rkey, journal_typ
 
     RD_LOGD(rkey.traceID, "in follower_create_req: rreq={}, addr=0x{:x}", rreq->to_string(),
             reinterpret_cast< uintptr_t >(rreq.get()));
+    return rreq;
+}
+
+repl_req_ptr_t RaftReplDev::applier_create_app_ctrl_req(repl_key const& rkey, raft_buf_ptr_t const& journal_buf) {
+    auto rreq = repl_req_ptr_t(new repl_req_ctx());
+    // Not gated on quiescence like init_req_ctx: the entry allocates no blocks and NuRaft is already appending it.
+    rreq->init(rkey, journal_type_t::HS_APP_CTRL, false /* is_proposer */, sisl::blob{}, sisl::blob{}, 0, m_listener);
+    rreq->change_raft_journal_buf(journal_buf, true /* adjust_hdr_key */);
     return rreq;
 }
 
@@ -1732,7 +1790,7 @@ void RaftReplDev::handle_rollback(repl_req_ptr_t rreq) {
     m_listener->on_rollback(rreq->lsn(), rreq->header(), rreq->key(), rreq);
     // 2. remove the request from maps
     m_state_machine->unlink_lsn_to_req(rreq->lsn(), rreq);
-    m_repl_key_req_map.erase(rreq->rkey());
+    if (rreq->op_code() != journal_type_t::HS_APP_CTRL) { m_repl_key_req_map.erase(rreq->rkey()); }
 
     // 3. free the allocated blocks
     if (rreq->has_state(repl_req_state_t::BLK_ALLOCATED)) {
@@ -1751,7 +1809,7 @@ void RaftReplDev::handle_commit(repl_req_ptr_t rreq, bool recovery) {
     if (!rreq->has_state(repl_req_state_t::DATA_COMMITTED)) { commit_blk(rreq); }
 
     auto cur_dsn = m_next_dsn.load(std::memory_order_relaxed);
-    while (cur_dsn <= rreq->dsn()) {
+    while ((rreq->op_code() != journal_type_t::HS_APP_CTRL) && (cur_dsn <= rreq->dsn())) {
         m_next_dsn.compare_exchange_strong(cur_dsn, rreq->dsn() + 1);
     }
 
@@ -1794,7 +1852,7 @@ void RaftReplDev::handle_commit(repl_req_ptr_t rreq, bool recovery) {
     // 3. since the old rreq has been removed, the follower alloc new blks for LSN 100, resulting in unnecessary garbage
     // By deferring the removal of the request until after the listener's commit, the listener can recognize that
     // data already exist for duplicated requests, preventing the unnecessary allocation described in step 3.
-    m_repl_key_req_map.erase(rreq->rkey());
+    if (rreq->op_code() != journal_type_t::HS_APP_CTRL) { m_repl_key_req_map.erase(rreq->rkey()); }
     // Remove the request from lsn map.
     m_state_machine->unlink_lsn_to_req(rreq->lsn(), rreq);
     if (!rreq->is_proposer()) rreq->clear();
@@ -1831,7 +1889,7 @@ void RaftReplDev::handle_error(repl_req_ptr_t const& rreq, ReplServiceError err)
     }
 
     // Remove from the map and thus its no longer accessible from applier_create_req
-    m_repl_key_req_map.erase(rreq->rkey());
+    if (rreq->op_code() != journal_type_t::HS_APP_CTRL) { m_repl_key_req_map.erase(rreq->rkey()); }
 
     // Ensure non-volatile lsn not exist because handle_error should not be called after append entries.
     auto exist_rreq = m_state_machine->lsn_to_req(rreq->lsn());
@@ -2491,6 +2549,11 @@ nuraft::cb_func::ReturnCode RaftReplDev::raft_event(nuraft::cb_func::Type type, 
             auto term = entry->get_term();
             if (entry->get_val_type() != nuraft::log_val_type::app_log) { continue; }
             if (entry->get_buf_ptr()->size() == 0) { continue; }
+            // localize_journal_entry_finish creates its request at append, outside the repl_key map.
+            if (r_cast< repl_journal_entry const* >(entry->get_buf().data_begin())->code ==
+                journal_type_t::HS_APP_CTRL) {
+                continue;
+            }
             // skipping localize for already committed log(dup), they anyway will be discard
             // by nuraft before append_log.
             if (lsn <= last_commit_lsn) {
@@ -2645,6 +2708,12 @@ void RaftReplDev::cp_flush(CP* cp, cshared< ReplDevCPContext > ctx) {
         RD_LOGI(NO_TRACE_ID, "Raft repl dev is destroyed, ignore cp flush");
         return;
     }
+#ifdef _PRERELEASE
+    if (iomgr_flip::instance()->test_flip("raft_repl_dev_skip_cp_flush")) {
+        RD_LOGI(NO_TRACE_ID, "Flip is enabled, skip cp flush so restart replays every committed entry");
+        return;
+    }
+#endif
 
     auto const lsn = ctx->cp_lsn;
     auto const clsn = ctx->compacted_to_lsn;
@@ -2826,7 +2895,7 @@ void RaftReplDev::on_log_found(logstore_seq_num_t lsn, log_buffer buf, void* ctx
 
     auto const new_req = repl_req_ptr_t(new repl_req_ctx());
     repl_req_ptr_t rreq;
-    auto const happened =
+    auto const happened = (jentry->code == journal_type_t::HS_APP_CTRL) ||
         m_repl_key_req_map.try_emplace_or_cvisit(rkey, new_req, [&rreq](auto const& entry) { rreq = entry.second; });
     if (happened) { rreq = new_req; }
     RD_DBG_ASSERT((rreq != nullptr), "Unexpected error in map_repl_key_to_req");

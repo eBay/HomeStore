@@ -89,6 +89,7 @@ ENUM(journal_type_t, uint16_t,
      HS_CTRL_UPDATE_TRUNCATION_BOUNDARY = 5, // Control message to update truncation boundary
      HS_CTRL_REMOVE_MEMBER = 6,              // Control message to remove a member from the group
      HS_CTRL_CLEAN_REPLACE_TASK = 7,         // Control message to clean replace member task
+     HS_APP_CTRL = 8,                        // Header-only application entry proposed through repl_dev::propose()
 )
 
 ENUM(repl_dev_stage_t, uint8_t, INIT, ACTIVE, UNREADY, DESTROYING, DESTROYED, PERMANENT_DESTROYED);
@@ -549,6 +550,20 @@ public:
     /// into that batch (the token submits on destruction).
     virtual void async_alloc_write(sisl::blob const& header, sisl::blob const& key, sisl::sg_list const& value,
                                    repl_req_ptr_t ctx, io_batch* batch = nullptr, trace_id_t tid = 0) = 0;
+
+    /// @brief Replicates an opaque message through the group's RAFT log. Every member, the proposer included,
+    /// receives it as the header in on_pre_commit/on_commit/on_rollback, with an empty key and a ctx whose op_code()
+    /// is HS_APP_CTRL.
+    ///
+    /// OK means the entry is committed.
+    /// On the leader the call blocks for one log flush, so call it from a control thread, not an iomgr reactor, and
+    /// never wait for it inside a listener callback.
+    ///
+    /// @param msg - Copied into the journal entry before this call returns
+    /// @return NOT_LEADER on a follower; other errors are retriable by the caller
+    virtual async_status propose([[maybe_unused]] sisl::blob const& msg, [[maybe_unused]] trace_id_t tid = 0) {
+        co_return std::unexpected(make_error_condition(ReplServiceError::NOT_IMPLEMENTED));
+    }
 
     /// @brief Reads the data and returns a future to continue on
     /// @param bid Block id to read

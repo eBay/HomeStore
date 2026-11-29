@@ -14,6 +14,7 @@
  *********************************************************************************/
 #pragma once
 
+#include <set>
 #include <vector>
 #include <iostream>
 #include <filesystem>
@@ -143,11 +144,21 @@ public:
         }
     };
 
+    struct app_ctrl_header {
+        static constexpr uint64_t MAGIC = 0x4150505f4354524cUL;
+        uint64_t magic{MAGIC};
+        uint64_t key_id{0};
+    };
+
     TestReplicatedDB() = default;
     virtual ~TestReplicatedDB() = default;
 
     void on_commit(int64_t lsn, sisl::blob const& header, sisl::blob const& key,
                    std::vector< multi_blk_id > const& blkids, cintrusive< repl_req_ctx >& ctx) override {
+        if (ctx->op_code() == journal_type_t::HS_APP_CTRL) {
+            record_app_ctrl_commit(lsn, header, key);
+            return;
+        }
         ASSERT_EQ(header.size(), sizeof(test_req::journal_header));
         ASSERT_EQ(blkids.size(), 1);
 
@@ -175,6 +186,11 @@ public:
 
     bool on_pre_commit(int64_t lsn, const sisl::blob& header, const sisl::blob& key,
                        cintrusive< repl_req_ctx >& ctx) override {
+        if (ctx->op_code() == journal_type_t::HS_APP_CTRL) {
+            EXPECT_EQ(header.size(), sizeof(app_ctrl_header));
+            EXPECT_EQ(key.size(), 0);
+            EXPECT_EQ(r_cast< app_ctrl_header const* >(header.cbytes())->magic, app_ctrl_header::MAGIC);
+        }
         LOGINFOMOD(replication, "[Replica={}] Received pre-commit on lsn={} dsn={}", g_helper->replica_num(), lsn,
                    ctx->dsn());
         return true;
@@ -182,10 +198,19 @@ public:
 
     void on_rollback(int64_t lsn, const sisl::blob& header, const sisl::blob& key,
                      cintrusive< repl_req_ctx >& ctx) override {
+        if (ctx->op_code() == journal_type_t::HS_APP_CTRL) {
+            ASSERT_EQ(header.size(), sizeof(app_ctrl_header));
+            std::unique_lock lk(db_mtx_);
+            app_ctrl_rolled_back_.insert(r_cast< app_ctrl_header const* >(header.cbytes())->key_id);
+        }
         LOGINFOMOD(replication, "[Replica={}] Received rollback on lsn={}", g_helper->replica_num(), lsn);
     }
 
     void on_restart() {
+        {
+            std::unique_lock lk(db_mtx_);
+            app_ctrl_delivered_this_boot_.clear();
+        }
         LOGINFOMOD(replication, "restarted repl dev for [Replica={}] Group={}", g_helper->replica_num(),
                    boost::uuids::to_string(device()->group_id()));
     }
@@ -468,6 +493,66 @@ public:
         return inmem_db_.size();
     }
 
+    void record_app_ctrl_commit(int64_t lsn, sisl::blob const& header, sisl::blob const& key) {
+        ASSERT_EQ(header.size(), sizeof(app_ctrl_header));
+        ASSERT_EQ(key.size(), 0);
+        auto const& hdr = *r_cast< app_ctrl_header const* >(header.cbytes());
+        ASSERT_EQ(hdr.magic, app_ctrl_header::MAGIC);
+        auto const key_id = hdr.key_id;
+        LOGINFOMOD(replication, "[Replica={}] Received app ctrl commit on lsn={} key={}", g_helper->replica_num(), lsn,
+                   key_id);
+
+        std::unique_lock lk(db_mtx_);
+        ASSERT_TRUE(app_ctrl_delivered_this_boot_.insert(lsn).second)
+            << "lsn=" << lsn << " committed twice in one boot";
+        // Restart replays committed entries into this same listener, so an lsn may arrive again but never changed.
+        auto const [lsn_it, new_lsn] = app_ctrl_lsn_to_key_.try_emplace(lsn, key_id);
+        ASSERT_EQ(lsn_it->second, key_id) << "lsn=" << lsn << " delivered with a different entry";
+        auto const [key_it, new_key] = app_ctrl_key_to_lsn_.try_emplace(key_id, lsn);
+        ASSERT_EQ(key_it->second, lsn) << "key=" << key_id << " applied at two lsns";
+    }
+
+    uint64_t app_ctrl_commit_count() {
+        std::shared_lock lk(db_mtx_);
+        return app_ctrl_lsn_to_key_.size();
+    }
+
+    bool has_app_ctrl_key(uint64_t key_id) {
+        std::shared_lock lk(db_mtx_);
+        return app_ctrl_key_to_lsn_.contains(key_id);
+    }
+
+    std::vector< int64_t > app_ctrl_lsns() {
+        std::shared_lock lk(db_mtx_);
+        std::vector< int64_t > lsns;
+        for (auto const& [lsn, key_id] : app_ctrl_lsn_to_key_) {
+            lsns.push_back(lsn);
+        }
+        return lsns;
+    }
+
+    bool app_ctrl_delivered_this_boot(int64_t lsn) {
+        std::shared_lock lk(db_mtx_);
+        return app_ctrl_delivered_this_boot_.contains(lsn);
+    }
+
+    std::set< uint64_t > app_ctrl_rolled_back() {
+        std::shared_lock lk(db_mtx_);
+        return app_ctrl_rolled_back_;
+    }
+
+    // Equal on two replicas iff they applied the same entries at the same lsns.
+    uint64_t app_ctrl_fingerprint() {
+        std::shared_lock lk(db_mtx_);
+        uint64_t h{0xcbf29ce484222325UL};
+        for (auto const& [lsn, key_id] : app_ctrl_lsn_to_key_) {
+            for (uint64_t v : {uint64_cast(lsn), key_id}) {
+                h = (h ^ v) * 0x100000001b3UL;
+            }
+        }
+        return h;
+    }
+
     void create_snapshot() {
         auto raft_repl_dev = std::dynamic_pointer_cast< RaftReplDev >(device());
         ulong snapshot_idx = raft_repl_dev->raft_server()->create_snapshot();
@@ -496,6 +581,10 @@ public:
 private:
     std::map< Key, Value > inmem_db_;
     std::map< int64_t, Value > lsn_index_;
+    std::map< int64_t, uint64_t > app_ctrl_lsn_to_key_;
+    std::map< uint64_t, int64_t > app_ctrl_key_to_lsn_;
+    std::set< int64_t > app_ctrl_delivered_this_boot_;
+    std::set< uint64_t > app_ctrl_rolled_back_;
     uint64_t commit_count_{0};
     std::shared_mutex db_mtx_;
     uint64_t last_committed_lsn{0};
@@ -684,6 +773,62 @@ public:
         written_entries_ += num_entries;
         if (wait_for_commit) { this->wait_for_all_commits(); }
     }
+    uint64_t new_app_ctrl_key() { return (uint64_cast(g_helper->replica_num()) << 48) | ++app_ctrl_keys_; }
+
+    status propose_app_ctrl(uint64_t key_id, shared< TestReplicatedDB > db = nullptr) {
+        if (db == nullptr) { db = pick_one_db(); }
+        TestReplicatedDB::app_ctrl_header hdr{.key_id = key_id};
+        return sisl::async::sync_get(db->device()->propose(sisl::blob{uintptr_cast(&hdr), sizeof(hdr)}));
+    }
+
+    void wait_for_app_ctrl_commits(uint64_t expected, shared< TestReplicatedDB > db = nullptr) {
+        if (db == nullptr) { db = pick_one_db(); }
+        test_common::wait_deadline const deadline{fmt::format("{} app ctrl commits", expected)};
+        while (db->app_ctrl_commit_count() < expected) {
+            deadline.check(fmt::format("received {}", db->app_ctrl_commit_count()));
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        ASSERT_EQ(db->app_ctrl_commit_count(), expected);
+    }
+
+    // A started or restarted replica attaches its repl dev to the listener asynchronously.
+    void wait_for_device(shared< TestReplicatedDB > db = nullptr) {
+        if (db == nullptr) { db = pick_one_db(); }
+        test_common::wait_deadline const deadline{"the repl dev to be attached after start"};
+        while (db->device() == nullptr) {
+            deadline.check();
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+
+    // Every replica must call this; it uses two barriers.
+    void verify_app_ctrl_same_on_all_replicas(shared< TestReplicatedDB > db = nullptr) {
+        if (db == nullptr) { db = pick_one_db(); }
+        auto const replicas = SISL_OPTIONS["replicas"].as< uint32_t >();
+        // An entry proposed before the caller stopped waiting can still be applying, so compare until the logs settle.
+        // Every replica reads the same published values, so all of them leave this loop in the same round.
+        constexpr uint32_t max_rounds = 50;
+        for (uint32_t round{1};; ++round) {
+            auto const mine = db->app_ctrl_fingerprint();
+            g_helper->publish_value(mine);
+            g_helper->sync_for_verify_start();
+            bool all_same{true};
+            for (uint16_t r{0}; r < replicas; ++r) {
+                all_same = all_same && (g_helper->published_value(r) == g_helper->published_value(0));
+            }
+            if (all_same || (round == max_rounds)) {
+                for (uint16_t r{0}; r < replicas; ++r) {
+                    EXPECT_EQ(g_helper->published_value(r), mine)
+                        << "replica " << r << " applied a different app ctrl log";
+                }
+                g_helper->sync_for_verify_start();
+                return;
+            }
+            g_helper->sync_for_verify_start();
+            std::this_thread::sleep_for(std::chrono::milliseconds{200});
+        }
+    }
+
     replica_id_t wait_and_get_leader_id() {
         test_common::wait_deadline const deadline{"a leader to be elected"};
         do {
@@ -951,6 +1096,7 @@ public:
 
 protected:
     std::vector< std::shared_ptr< TestReplicatedDB > > dbs_;
+    std::atomic< uint64_t > app_ctrl_keys_{0};
     uint32_t written_entries_{0};
 
 #ifdef _PRERELEASE
