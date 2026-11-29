@@ -553,14 +553,22 @@ public:
 
     /// @brief Replicates an opaque message through the group's RAFT log. Every member, the proposer included,
     /// receives it as the header in on_pre_commit/on_commit/on_rollback, with an empty key and a ctx whose op_code()
-    /// is HS_APP_CTRL.
+    /// is HS_APP_CTRL. ctx->is_proposer() is false on every member, so identify your own entries from msg.
     ///
-    /// OK means the entry is committed.
+    /// OK means committed when this member is the leader, and accepted by the leader when the entry was forwarded
+    /// (repl_application::need_auto_forwarding); a forwarded entry can still be lost if that leader fails before
+    /// committing it.
+    /// Keep fewer than 10 forwarded calls in flight per group on a member: NuRaft queues the rest and drops the
+    /// queue without a result on shutdown.
     /// On the leader the call blocks for one log flush, so call it from a control thread, not an iomgr reactor, and
     /// never wait for it inside a listener callback.
+    /// The awaiting caller resumes on NuRaft's commit thread (leader) or forwarding reply thread (follower); hand any
+    /// blocking work off to another thread.
     ///
     /// @param msg - Copied into the journal entry before this call returns
-    /// @return NOT_LEADER on a follower; other errors are retriable by the caller
+    /// @return NOT_LEADER on a follower without forwarding. NOT_IMPLEMENTED, STOPPING and SERVER_IS_LEAVING are final
+    /// for this repl_dev. Other errors may be retried, but an entry that returned an error can still commit, so a
+    /// retried msg must be idempotent or carry an id the application deduplicates on.
     virtual async_status propose([[maybe_unused]] sisl::blob const& msg, [[maybe_unused]] trace_id_t tid = 0) {
         co_return std::unexpected(make_error_condition(ReplServiceError::NOT_IMPLEMENTED));
     }

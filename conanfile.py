@@ -54,7 +54,7 @@ class HomestoreConan(ConanFile):
     def requirements(self):
         self.requires("iomgr/[^13.0]@oss/dev", transitive_headers=True)
         self.requires("sisl/[^14.9]@oss/dev", transitive_headers=True)
-        self.requires("nuraft_mesg/[^5.0]@oss/dev", transitive_headers=True)
+        self.requires("nuraft_mesg/[^5.0.5]@oss/dev", transitive_headers=True)
         if self.settings.arch in ['x86', 'x86_64']:
             self.requires("isa-l/[^2.30]", transitive_headers=True)
 

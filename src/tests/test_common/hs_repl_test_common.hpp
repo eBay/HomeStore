@@ -56,7 +56,9 @@ SISL_OPTION_GROUP(test_repl_common_setup,
                    ::cxxopts::value< std::vector< std::string > >(), "path [...]"),
                   (wait_timeout_sec, "", "wait_timeout_sec",
                    "Max seconds a replica waits on the others (barriers, leader, commits, group destroy); 0 = forever",
-                   ::cxxopts::value< uint32_t >()->default_value("600"), "seconds"));
+                   ::cxxopts::value< uint32_t >()->default_value("600"), "seconds"),
+                  (auto_forwarding, "", "auto_forwarding", "the test application asks for auto forwarding",
+                   ::cxxopts::value< bool >()->default_value("false"), "true or false"));
 
 using namespace homestore;
 namespace bip = boost::interprocess;
@@ -166,6 +168,7 @@ public:
 
         homestore::repl_impl_type get_impl_type() const override { return homestore::repl_impl_type::server_side; }
         bool need_timeline_consistency() const { return false; }
+        bool need_auto_forwarding() const override { return SISL_OPTIONS["auto_forwarding"].as< bool >(); }
 
         std::shared_ptr< homestore::repl_dev_listener >
         create_repl_dev_listener(homestore::group_id_t group_id) override {

@@ -34,6 +34,10 @@ static std::pair< sisl::blob, sisl::blob > header_only_extract(nuraft::buffer& b
 }
 
 ReplServiceError RaftStateMachine::propose_to_raft(repl_req_ptr_t rreq) {
+    if (m_rd.rejects_forwardable_request()) {
+        RD_LOGD(rreq->traceID(), "Raft Channel: not leader, rejecting rreq=[{}]", rreq->to_compact_string());
+        return ReplServiceError::NOT_LEADER;
+    }
     rreq->create_journal_entry(true /* raft_buf */, m_rd.server_id());
     RD_LOGT(rreq->traceID(), "Raft Channel: propose journal_entry=[{}] ", rreq->journal_entry()->to_string());
 

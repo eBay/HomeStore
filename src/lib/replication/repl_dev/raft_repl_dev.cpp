@@ -582,6 +582,10 @@ async_status RaftReplDev::remove_member(const replica_id_t& member, uint32_t com
 }
 
 ReplServiceError RaftReplDev::do_remove_member(const replica_id_t& member, bool wait_and_verify, uint64_t trace_id) {
+    if (rejects_forwardable_request()) {
+        RD_LOGI(trace_id, "Member to remove failed, not leader");
+        return ReplServiceError::RETRY_REQUEST;
+    }
     // The member should not be the leader.
     if (m_my_repl_id == member && m_my_repl_id == get_leader_id()) {
         // If leader is the member requested to move out, then give up leadership and return error.
@@ -967,6 +971,12 @@ void RaftReplDev::propose_truncate_boundary() {
 void RaftReplDev::async_alloc_write(sisl::blob const& header, sisl::blob const& key, sisl::sg_list const& data,
                                     repl_req_ptr_t rreq, io_batch* batch, trace_id_t tid) {
     if (!rreq) { rreq = repl_req_ptr_t(new repl_req_ctx{}); }
+    if (m_repl_svc.auto_forwarding()) {
+        // A forwarded write can commit on a new leader after this member reported it failed and freed its blocks.
+        RD_LOGW(tid, "Raft channel: async_alloc_write is not supported with auto forwarding");
+        m_listener->on_error(ReplServiceError::NOT_IMPLEMENTED, header, key, rreq);
+        return;
+    }
 
     {
         auto const guard = m_stage.access();
@@ -2111,6 +2121,8 @@ async_status RaftReplDev::become_leader() {
 }
 
 bool RaftReplDev::is_leader() const { return repl_ctx() && repl_ctx()->is_raft_leader(); }
+
+bool RaftReplDev::rejects_forwardable_request() const { return m_repl_svc.auto_forwarding() && !is_leader(); }
 
 replica_id_t RaftReplDev::get_leader_id() const {
     static replica_id_t empty_uuid = boost::uuids::nil_uuid();

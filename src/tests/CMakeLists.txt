@@ -145,7 +145,11 @@ if (${io_tests})
         add_test(NAME MetaBlkMgr-Epoll COMMAND test_meta_blk_mgr)
         add_test(NAME DataService-Epoll COMMAND test_data_service)
         add_test(NAME RaftReplDev-Epoll COMMAND test_raft_repl_dev)
+        add_test(NAME RaftReplDevForwarding-Epoll COMMAND test_raft_repl_dev --gtest_filter=RaftReplDevTest.Forwarding_*
+                 --auto_forwarding=true)
         add_test(NAME RaftReplDevDynamic-Epoll COMMAND test_raft_repl_dev_dynamic --override_config homestore_config.consensus.replace_member_sync_check_interval_ms=1000)
+        set_tests_properties(RaftReplDev-Epoll RaftReplDevForwarding-Epoll RaftReplDevDynamic-Epoll
+                             PROPERTIES RESOURCE_LOCK raft_repl_test_resources)
         add_test(NAME SoloReplDev-Epoll COMMAND test_solo_repl_dev --solo_force_replay=true)
     endif()
 

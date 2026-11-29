@@ -59,6 +59,7 @@ private:
     iomgr::IOReactor* m_fetcher_reactor{nullptr};
     std::atomic< int32_t > restart_counter{0};
     std::mutex raft_restart_mutex;
+    bool m_auto_forwarding{false};
 
 public:
     RaftReplService(cshared< repl_application >& repl_app);
@@ -74,6 +75,7 @@ public:
                                                                     nuraft_mesg::group_id_t const& group_id) override;
     nuraft_mesg::manager& msg_manager() { return *m_msg_mgr; }
     void add_to_fetch_queue(cshared< RaftReplDev >& rdev, std::vector< repl_req_ptr_t > rreqs);
+    bool auto_forwarding() const { return m_auto_forwarding; }
 
 protected:
     ///////////////////// Overrides of GenericReplService ////////////////////

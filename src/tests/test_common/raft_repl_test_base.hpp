@@ -144,6 +144,11 @@ public:
         }
     };
 
+    // A request whose error a test waits for, instead of failing the io runner.
+    struct expect_error_req : public repl_req_ctx {
+        std::atomic< ReplServiceError > error{ReplServiceError::OK};
+    };
+
     struct app_ctrl_header {
         static constexpr uint64_t MAGIC = 0x4150505f4354524cUL;
         uint64_t magic{MAGIC};
@@ -217,6 +222,10 @@ public:
 
     void on_error(ReplServiceError error, const sisl::blob& header, const sisl::blob& key,
                   cintrusive< repl_req_ctx >& ctx) override {
+        if (auto* expected = dynamic_cast< expect_error_req* >(ctx.get())) {
+            expected->error = error;
+            return;
+        }
         LOGINFOMOD(replication, "[Replica={}] Received error={} on key={}", g_helper->replica_num(), enum_name(error),
                    *(r_cast< uint64_t const* >(key.cbytes())));
         g_helper->runner().comp_promise_.set_exception(std::make_exception_ptr(error));

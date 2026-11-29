@@ -293,6 +293,8 @@ public:
                                                           trace_id_t tid = 0) override;
     async_status become_leader() override;
     bool is_leader() const override;
+    // With auto forwarding, keeps HomeStore's own proposals and membership changes leader-only.
+    bool rejects_forwardable_request() const;
     replica_id_t get_leader_id() const override;
     std::vector< peer_info > get_replication_status() const override;
     std::vector< replica_id_t > get_replication_quorum() override;

@@ -214,6 +214,7 @@ TEST_F(RaftReplDevTest, Propose_On_Leader) {
 }
 
 TEST_F(RaftReplDevTest, Propose_On_Follower_Not_Leader) {
+    if (SISL_OPTIONS["auto_forwarding"].as< bool >()) { GTEST_SKIP() << "Followers forward proposals"; }
     g_helper->sync_for_test_start();
     auto db = pick_one_db();
     if (wait_and_get_leader_id() != g_helper->my_replica_id()) {
@@ -430,6 +431,146 @@ TEST_F(RaftReplDevTest, Propose_Rollback) {
         }
     }
     g_helper->sync_for_test_start();
+    verify_app_ctrl_same_on_all_replicas();
+    g_helper->sync_for_cleanup_start();
+}
+
+#define SKIP_UNLESS_FORWARDING()                                                                                       \
+    if (!SISL_OPTIONS["auto_forwarding"].as< bool >()) { GTEST_SKIP() << "Needs --auto_forwarding=true"; }
+
+TEST_F(RaftReplDevTest, Forwarding_Propose_On_Follower) {
+    SKIP_UNLESS_FORWARDING();
+    g_helper->sync_for_test_start();
+    constexpr uint64_t per_follower = 5;
+    auto db = pick_one_db();
+    if (wait_and_get_leader_id() != g_helper->my_replica_id()) {
+        for (uint64_t i{0}; i < per_follower; ++i) {
+            auto const r = propose_app_ctrl(new_app_ctrl_key(), db);
+            ASSERT_TRUE(r.has_value()) << r.error().message();
+        }
+    }
+    wait_for_app_ctrl_commits((SISL_OPTIONS["replicas"].as< uint32_t >() - 1) * per_follower);
+    verify_app_ctrl_same_on_all_replicas();
+    g_helper->sync_for_cleanup_start();
+}
+
+// The leader's own proposals of this term all have repl_key{leader, term, 0} and each follower's forwarded ones
+// {follower, term, 0}, so concurrent proposals from every member collide on keys.
+TEST_F(RaftReplDevTest, Forwarding_Concurrent_Leader_And_Follower_Propose) {
+    SKIP_UNLESS_FORWARDING();
+    g_helper->sync_for_test_start();
+    constexpr uint64_t num_threads = 2;
+    constexpr uint64_t per_thread = 10;
+    auto db = pick_one_db();
+    std::vector< std::thread > proposers;
+    for (uint64_t t{0}; t < num_threads; ++t) {
+        proposers.emplace_back([this, db] {
+            for (uint64_t i{0}; i < per_thread; ++i) {
+                auto const r = propose_app_ctrl(new_app_ctrl_key(), db);
+                EXPECT_TRUE(r.has_value()) << r.error().message();
+            }
+        });
+    }
+    for (auto& t : proposers) {
+        t.join();
+    }
+    wait_for_app_ctrl_commits(SISL_OPTIONS["replicas"].as< uint32_t >() * num_threads * per_thread);
+    verify_app_ctrl_same_on_all_replicas();
+    g_helper->sync_for_cleanup_start();
+}
+
+TEST_F(RaftReplDevTest, Forwarding_Alloc_Write_Rejected) {
+    SKIP_UNLESS_FORWARDING();
+    g_helper->sync_for_test_start();
+    auto db = pick_one_db();
+    auto req = intrusive< TestReplicatedDB::expect_error_req >(new TestReplicatedDB::expect_error_req());
+    uint64_t hdr{0};
+    db->device()->async_alloc_write(sisl::blob{uintptr_cast(&hdr), sizeof(hdr)}, sisl::blob{}, sisl::sg_list{}, req);
+    ASSERT_EQ(req->error.load(), ReplServiceError::NOT_IMPLEMENTED);
+    g_helper->sync_for_verify_start();
+
+    // Commits after any write that slipped through would have, so no data commit proves none did.
+    run_on_leader(db, [this, db] { ASSERT_TRUE(propose_app_ctrl(new_app_ctrl_key(), db).has_value()); });
+    wait_for_app_ctrl_commits(1);
+    ASSERT_EQ(db->db_commit_count(), 0);
+    verify_app_ctrl_same_on_all_replicas();
+    g_helper->sync_for_cleanup_start();
+}
+
+// Destroy proposes HS_CTRL_DESTROY through propose_to_raft; forwarded, it would destroy the group on the leader.
+TEST_F(RaftReplDevTest, Forwarding_Follower_Destroy_Rejected) {
+    SKIP_UNLESS_FORWARDING();
+    g_helper->sync_for_test_start();
+    this->assign_leader(0);
+    auto db = pick_one_db();
+    if (g_helper->replica_num() == 1) {
+        auto const r = sisl::async::sync_get(hs()->repl_service().remove_repl_dev(db->device()->group_id()));
+        ASSERT_FALSE(r.has_value());
+        ASSERT_EQ(r.error(), make_error_condition(ReplServiceError::NOT_LEADER));
+    }
+    g_helper->sync_for_verify_start();
+
+    run_on_leader(db, [this, db] { ASSERT_TRUE(propose_app_ctrl(new_app_ctrl_key(), db).has_value()); });
+    wait_for_app_ctrl_commits(1);
+    verify_app_ctrl_same_on_all_replicas();
+    g_helper->sync_for_cleanup_start();
+}
+
+TEST_F(RaftReplDevTest, Forwarding_Follower_Remove_Member_Rejected) {
+    SKIP_UNLESS_FORWARDING();
+    g_helper->sync_for_test_start();
+    this->assign_leader(0);
+    auto db = pick_one_db();
+    if (g_helper->replica_num() == 1) {
+        auto const r = sisl::async::sync_get(hs()->repl_service().remove_member(
+            db->device()->group_id(), g_helper->replica_id(2), 0 /* commit_quorum */, false /* wait_and_verify */));
+        ASSERT_FALSE(r.has_value());
+        ASSERT_EQ(r.error(), make_error_condition(ReplServiceError::RETRY_REQUEST));
+    }
+    g_helper->sync_for_verify_start();
+
+    // A forwarded removal would already be committed on the leader once the next proposal is.
+    run_on_leader(db, [this, db] { ASSERT_TRUE(propose_app_ctrl(new_app_ctrl_key(), db).has_value()); });
+    wait_for_app_ctrl_commits(1);
+    auto const raft = std::dynamic_pointer_cast< RaftReplDev >(db->device())->raft_server();
+    ASSERT_EQ(raft->get_config()->get_servers().size(), SISL_OPTIONS["replicas"].as< uint32_t >());
+    verify_app_ctrl_same_on_all_replicas();
+    g_helper->sync_for_cleanup_start();
+}
+
+TEST_F(RaftReplDevTest, Forwarding_Leader_Restart_During_Forward) {
+    SKIP_UNLESS_FORWARDING();
+    g_helper->sync_for_test_start();
+    this->assign_leader(0);
+    auto db = pick_one_db();
+    g_helper->sync_for_verify_start();
+
+    if (g_helper->replica_num() == 0) {
+        g_helper->restart();
+    } else {
+        // Keeps proposing until one fails, which proves a proposal overlapped the leader being down.
+        bool saw_error{false};
+        auto const give_up = std::chrono::steady_clock::now() + std::chrono::seconds{120};
+        while (!saw_error && (std::chrono::steady_clock::now() < give_up)) {
+            TestReplicatedDB::app_ctrl_header hdr{.key_id = new_app_ctrl_key()};
+            auto r = std::make_shared< status >();
+            auto const completed = sisl::async::sync_wait_for(
+                [](shared< repl_dev > rd, TestReplicatedDB::app_ctrl_header hdr,
+                   shared< status > out) -> sisl::async::task< void > {
+                    *out = co_await rd->propose(sisl::blob{uintptr_cast(&hdr), sizeof(hdr)});
+                }(db->device(), hdr, r),
+                std::chrono::seconds{30});
+            ASSERT_TRUE(completed) << "forwarded propose() did not complete while the leader restarted";
+            saw_error = !r->has_value();
+        }
+        ASSERT_TRUE(saw_error) << "no proposal overlapped the leader restart";
+    }
+    g_helper->sync_for_test_start();
+
+    // Entries accepted by the restarting leader may be lost, so only the final logs are compared.
+    wait_for_device(db);
+    this->assign_leader(0);
+    propose_marker_and_wait((0xFFFFUL << 48) | 3);
     verify_app_ctrl_same_on_all_replicas();
     g_helper->sync_for_cleanup_start();
 }
