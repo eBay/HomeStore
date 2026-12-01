@@ -143,6 +143,11 @@ public:
     // recovered by key or by block of data. At present only non-timeline consistent replication is supported.
     virtual bool need_timeline_consistency() const = 0;
 
+    // Whether a follower's repl_dev::propose() is forwarded to the leader. Asked once when the replication service
+    // starts. Enabling it rejects async_alloc_write on every member, so only applications whose entries all go through
+    // propose() should enable it.
+    virtual bool need_auto_forwarding() const { return false; }
+
     // Called when the repl dev is found upon restart of the homestore instance. The caller should return an instance of
     // Listener corresponding to the repl_dev which will be used to perform the precommit/commit/rollback.
     virtual shared< repl_dev_listener > create_repl_dev_listener(group_id_t group_id) = 0;

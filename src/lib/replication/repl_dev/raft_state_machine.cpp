@@ -34,6 +34,10 @@ static std::pair< sisl::blob, sisl::blob > header_only_extract(nuraft::buffer& b
 }
 
 ReplServiceError RaftStateMachine::propose_to_raft(repl_req_ptr_t rreq) {
+    if (m_rd.rejects_forwardable_request()) {
+        RD_LOGD(rreq->traceID(), "Raft Channel: not leader, rejecting rreq=[{}]", rreq->to_compact_string());
+        return ReplServiceError::NOT_LEADER;
+    }
     rreq->create_journal_entry(true /* raft_buf */, m_rd.server_id());
     RD_LOGT(rreq->traceID(), "Raft Channel: propose journal_entry=[{}] ", rreq->journal_entry()->to_string());
 
@@ -165,6 +169,12 @@ repl_req_ptr_t RaftStateMachine::localize_journal_entry_finish(nuraft::log_entry
 
     repl_key rkey{
         .server_id = jentry->server_id, .term = lentry.get_term(), .dsn = jentry->dsn, .traceID = jentry->traceID};
+
+    // Kept out of the repl_key map: every HS_APP_CTRL entry of one leader and term has key {leader, term, 0}, as does
+    // the first data write of a new group.
+    if (jentry->code == journal_type_t::HS_APP_CTRL) {
+        return m_rd.applier_create_app_ctrl_req(rkey, lentry.get_buf_ptr());
+    }
 
     auto rreq = m_rd.repl_key_to_req(rkey);
 

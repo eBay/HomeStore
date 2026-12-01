@@ -125,6 +125,7 @@ void RaftReplService::start() {
     }
 
     // Step 2: Register all RAFT parameters. At the end of this step, raft is ready to be created/join group
+    m_auto_forwarding = m_repl_app->need_auto_forwarding();
     auto r_params = nuraft::raft_params()
                         .with_election_timeout_lower(HS_DYNAMIC_CONFIG(consensus.elect_to_low_ms))
                         .with_election_timeout_upper(HS_DYNAMIC_CONFIG(consensus.elect_to_high_ms))
@@ -139,7 +140,7 @@ void RaftReplService::start() {
                         .with_leadership_expiry(HS_DYNAMIC_CONFIG(consensus.leadership_expiry_ms))
                         .with_reserved_log_items(HS_DYNAMIC_CONFIG(consensus.num_reserved_log_items))
                         .with_snapshot_sync_ctx_timeout(HS_DYNAMIC_CONFIG(consensus.snapshot_sync_ctx_timeout_ms))
-                        .with_auto_forwarding(false);
+                        .with_auto_forwarding(m_auto_forwarding);
     // new_joiner_type fully disabled log pack behavior.
     // There is no callback available for handling and localizing the log entries within the pack, which could
     // result in data corruption.

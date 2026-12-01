@@ -21,6 +21,7 @@
 
 #include <mutex>
 #include <condition_variable>
+#include <array>
 #include <map>
 #include <set>
 #include <boost/process.hpp>
@@ -55,7 +56,9 @@ SISL_OPTION_GROUP(test_repl_common_setup,
                    ::cxxopts::value< std::vector< std::string > >(), "path [...]"),
                   (wait_timeout_sec, "", "wait_timeout_sec",
                    "Max seconds a replica waits on the others (barriers, leader, commits, group destroy); 0 = forever",
-                   ::cxxopts::value< uint32_t >()->default_value("600"), "seconds"));
+                   ::cxxopts::value< uint32_t >()->default_value("600"), "seconds"),
+                  (auto_forwarding, "", "auto_forwarding", "the test application asks for auto forwarding",
+                   ::cxxopts::value< bool >()->default_value("false"), "true or false"));
 
 using namespace homestore;
 namespace bip = boost::interprocess;
@@ -104,6 +107,7 @@ protected:
         uint32_t verify_start_count_{0};
         uint32_t cleanup_start_count_{0};
         uint64_t test_dataset_size_{0};
+        std::array< uint64_t, 16 > replica_values_{};
 
         void sync_for_member_start(uint32_t num_members = 0) {
             sync_for(registered_count_, repl_test_phase_t::MEMBER_START, num_members);
@@ -164,6 +168,7 @@ public:
 
         homestore::repl_impl_type get_impl_type() const override { return homestore::repl_impl_type::server_side; }
         bool need_timeline_consistency() const { return false; }
+        bool need_auto_forwarding() const override { return SISL_OPTIONS["auto_forwarding"].as< bool >(); }
 
         std::shared_ptr< homestore::repl_dev_listener >
         create_repl_dev_listener(homestore::group_id_t group_id) override {
@@ -415,6 +420,11 @@ public:
     void sync_for_cleanup_start(uint32_t num_members = 0) { ipc_data_->sync_for_cleanup_start(num_members); }
     void sync_dataset_size(uint64_t dataset_size) { ipc_data_->test_dataset_size_ = dataset_size; }
     uint64_t dataset_size() const { return ipc_data_->test_dataset_size_; }
+    void publish_value(uint64_t value) {
+        RELEASE_ASSERT_LT(replica_num_, ipc_data_->replica_values_.size(), "Too many replicas to publish values");
+        ipc_data_->replica_values_[replica_num_] = value;
+    }
+    uint64_t published_value(uint16_t replica) const { return ipc_data_->replica_values_.at(replica); }
 
     void exclusive_replica(std::function< void() > const& f) {
         std::unique_lock< bip::interprocess_mutex > lg(ipc_data_->exec_mtx_);
