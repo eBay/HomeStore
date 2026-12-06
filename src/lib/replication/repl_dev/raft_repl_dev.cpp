@@ -1038,7 +1038,7 @@ void RaftReplDev::async_alloc_write(sisl::blob const& header, sisl::blob const& 
         return;
     }
 
-    RD_LOGD(tid, "repl_key [{}], header size [{}] bytes, user_key size [{}] bytes, data size [{}] bytes", rreq->rkey(),
+    RD_LOGT(tid, "repl_key [{}], header size [{}] bytes, user_key size [{}] bytes, data size [{}] bytes", rreq->rkey(),
             header.size(), key.size(), data.size);
 
     // Add the request to the repl_dev_rreq map, it will be accessed throughout the life cycle of this request
@@ -1291,7 +1291,7 @@ repl_req_ptr_t RaftReplDev::applier_create_req(repl_key const& rkey, journal_typ
         return nullptr;
     }
 
-    RD_LOGD(rkey.traceID, "in follower_create_req: rreq={}, addr=0x{:x}", rreq->to_string(),
+    RD_LOGT(rkey.traceID, "in follower_create_req: rreq={}, addr=0x{:x}", rreq->to_string(),
             reinterpret_cast< uintptr_t >(rreq.get()));
     return rreq;
 }
@@ -2443,7 +2443,7 @@ nuraft::cb_func::ReturnCode RaftReplDev::raft_event(nuraft::cb_func::Type type, 
             return nuraft::cb_func::ReturnCode::ReturnNull;
         }
 
-        RD_LOGT(NO_TRACE_ID,
+        RD_LOGD(NO_TRACE_ID,
                 "Raft channel: Received {} append entries on follower from leader, term {}, lsn {} ~ {} , my "
                 "committed lsn {} , leader committed lsn {}",
                 entries.size(), raft_req->get_last_log_term(), start_lsn, start_lsn + entries.size() - 1,
