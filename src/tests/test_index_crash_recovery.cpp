@@ -1719,10 +1719,17 @@ TEST_F(IndexCrashTestTwoTables, SbRefreshSkipsRootOfNextCp) {
     }
     test_common::HSTestHelper::trigger_cp(true);
 
-    // CP N writes to table 1, so its completion refreshes table 1's superblock
-    insert_into(this->m_bt2, gap / 2, gap / 2 + 5);
-    // Hold CP N right before its superblock refresh until table 1's root has split in CP N+1
-    this->set_basic_flip("hold_index_sb_refresh", 1'000'000);
+    // CP N splits a leaf of table 1. That changes its node counters, so CP N's completion writes its superblock
+    uint32_t n_cp_n = 0;
+    for (auto const leaves = this->m_bt2->get_num_nodes().second; this->m_bt2->get_num_nodes().second == leaves;
+         ++n_cp_n) {
+        insert_into(this->m_bt2, gap / 2 + n_cp_n, gap / 2 + n_cp_n + 1);
+    }
+    // CP N's keys stay below the next durable key, and above the offsets that CP N+1 fills
+    ASSERT_LT(gap / 2 + n_cp_n, gap);
+    // Hold CP N right before its superblock refresh until table 1's root has split in CP N+1. The hold polls the
+    // flip every 10ms, so 3000 hits bound it to 30s: a stalled fill loop fails the test below rather than hanging it.
+    this->set_basic_flip("hold_index_sb_refresh", 3000);
     auto cp_n = hs()->cp_mgr().trigger_cp_flush(true /* force */);
 
     // CP N+1: fill the gaps until table 1's root splits
@@ -1731,7 +1738,10 @@ TEST_F(IndexCrashTestTwoTables, SbRefreshSkipsRootOfNextCp) {
             insert_into(this->m_bt2, g * gap + off, g * gap + off + 1);
         }
     }
-    this->remove_flip("hold_index_sb_refresh"); // Before any assert, or a failure leaves CP N held forever
+    // Release CP N before any assert can end the test, so a failure doesn't leave CP N held. If the hold expired,
+    // the flip has used up its count and there is nothing left to remove.
+    bool const held = (this->remove_flip("hold_index_sb_refresh") == 1);
+    ASSERT_TRUE(held) << "CP N's superblock refresh ran before table 1's root split";
     ASSERT_EQ(this->m_bt2->get_btree_depth(), 2);
     ASSERT_TRUE(sisl::async::sync_get(std::move(cp_n)));
 
@@ -1742,7 +1752,7 @@ TEST_F(IndexCrashTestTwoTables, SbRefreshSkipsRootOfNextCp) {
     for (uint32_t i = 0; i < n_durable; ++i) {
         ASSERT_EQ(get(i * gap), btree_status_t::success) << "durable key " << i * gap << " lost";
     }
-    for (uint32_t k = gap / 2; k < gap / 2 + 5; ++k) {
+    for (uint32_t k = gap / 2; k < gap / 2 + n_cp_n; ++k) {
         ASSERT_EQ(get(k), btree_status_t::success) << "durable key " << k << " lost";
     }
 }

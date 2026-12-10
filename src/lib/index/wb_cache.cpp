@@ -13,6 +13,7 @@
  * specific language governing permissions and limitations under the License.
  *
  *********************************************************************************/
+#include <chrono>
 #include <thread>
 #include <sisl/fds/thread_vector.hpp>
 #include <homestore/btree/detail/btree_node.hpp>
@@ -193,6 +194,7 @@ bool IndexWBCache::get_writable_buf(const BtreeNodePtr& node, CPContext* context
         // If its not clean, we do deep copy.
         auto new_buf = std::make_shared< IndexBuffer >(idx_buf->m_blkid, m_node_size, m_vdev->align_size());
         new_buf->m_created_cp_id = idx_buf->m_created_cp_id;
+        new_buf->m_index_ordinal = idx_buf->m_index_ordinal;
         new_buf->m_node_level = idx_buf->m_node_level;
         std::memcpy(new_buf->raw_buffer(), idx_buf->raw_buffer(), m_node_size);
 
@@ -1124,7 +1126,8 @@ void IndexWBCache::process_write_completion(IndexCPContext* cp_ctx, IndexBufferP
         do_flush_one_buf(cp_ctx, next_buf, false);
     } else if (!has_more) {
 #ifdef _PRERELEASE
-        // Lets a test change the tree in the next CP before this CP refreshes the index superblocks
+        // Lets a test change the tree in the next CP before this CP refreshes the index superblocks. Every 10ms poll
+        // consumes one hit of the flip, so its count is a time budget for the hold.
         while (iomgr_flip::instance()->test_flip("hold_index_sb_refresh")) {
             std::this_thread::sleep_for(std::chrono::milliseconds{10});
         }
