@@ -19,7 +19,6 @@
 #include "storage_engine_buffer.h"
 #include <sisl/fds/utils.hpp>
 #include "common/homestore_assert.hpp"
-#include <homestore/fault_cmt_service.hpp>
 #include <homestore/homestore.hpp>
 #include <sisl/async/coro.hpp>
 #include <iomgr/iomgr_flip.hpp>
@@ -220,7 +219,11 @@ void HomeRaftLogStore::write_at(ulong index, nuraft::ptr< nuraft::log_entry >& e
 
 void HomeRaftLogStore::end_of_append_batch(ulong start, ulong cnt) {
     auto end_lsn = to_store_lsn(start + cnt - 1);
-    m_log_store->flush(end_lsn);
+    if (!m_log_store->flush(end_lsn)) {
+        REPL_STORE_LOG(ERROR, "end_of_append_batch could not flush start={} cnt={}, durable lsn stays at {}", start,
+                       cnt, to_repl_lsn(m_last_durable_lsn));
+        return;
+    }
     m_last_durable_lsn = end_lsn;
     REPL_STORE_LOG(TRACE, "end_of_append_batch flushed upto start={} cnt={} lsn={}", start, cnt, start + cnt - 1);
 }
@@ -404,21 +407,13 @@ void HomeRaftLogStore::wait_for_log_store_ready() {
 void HomeRaftLogStore::set_last_durable_lsn(repl_lsn_t lsn) { m_last_durable_lsn = to_store_lsn(lsn); }
 
 void HomeRaftLogStore::on_journal_write_failed(std::error_condition status, int64_t lsn) {
-    auto const reason = fmt::format("logdev={} logstore={} lsn={}: journal flush failed, error={}", m_logdev_id,
-                                    m_logstore_id, lsn, status.message());
-    REPL_STORE_LOG(ERROR, "{}", reason);
-    // This lsn is a permanent hole (see LogDev::on_flush_completion()) -- there is no way to retry it from
-    // here, and letting NuRaft carry on treating this member as a healthy, fully-durable log holder would
-    // be unsafe. This runs on LogDev's flush thread (on_flush_completion's callback loop), not on any
-    // NuRaft call stack, so it's safe to call fc_service synchronously here.
-    if (hs()->has_fc_service()) {
-        // No per-group cookie available here (HomeRaftLogStore doesn't know its owning repl_dev's
-        // group_id) -- nullptr is the documented "no specific entity" case the embedder's callback
-        // already handles explicitly, rather than passing a value that only looks meaningful.
-        hs()->fc_service().trigger_fc(FaultContainmentEvent::ENTER, nullptr, reason);
-    } else {
-        HS_REL_ASSERT(false, "{}", reason);
-    }
+    // NuRaft takes an appended batch as durable once end_of_append_batch() returns, and that call cannot report a
+    // failure: a follower acks the batch to the leader right then, a leader counts it towards a commit. This lsn
+    // will never be written (see LogDev::flush()), and fault containment could not take back an ack, so the member
+    // stops here. Replication runs these callbacks within the flush, under the flush lock end_of_append_batch()
+    // takes, so the member stops before end_of_append_batch() returns for a batch whose flush fails here.
+    HS_REL_ASSERT(false, "logdev={} logstore={} lsn={}: journal flush failed, error={}", m_logdev_id, m_logstore_id,
+                  lsn, status.message());
 }
 
 } // namespace homestore
