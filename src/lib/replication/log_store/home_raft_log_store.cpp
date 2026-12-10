@@ -13,6 +13,8 @@
  *
  *********************************************************************************/
 
+#include <system_error>
+
 #include "home_raft_log_store.h"
 #include "storage_engine_buffer.h"
 #include <sisl/fds/utils.hpp>
@@ -168,9 +170,11 @@ ulong HomeRaftLogStore::append(nuraft::ptr< nuraft::log_entry >& entry) {
     REPL_STORE_LOG(TRACE, "append entry term={}, log_val_type={} size={}", entry->get_term(),
                    static_cast< uint32_t >(entry->get_val_type()), entry->get_buf().size());
     auto buf = entry->serialize();
-    auto const next_seq =
-        m_log_store->append_async(sisl::io_blob{buf->data_begin(), uint32_cast(buf->size()), false /* is_aligned */},
-                                  nullptr /* cookie */, [buf](int64_t, sisl::io_blob&, logdev_key, void*) {});
+    auto const next_seq = m_log_store->append_async(
+        sisl::io_blob{buf->data_begin(), uint32_cast(buf->size()), false /* is_aligned */}, nullptr /* cookie */,
+        [this, buf](int64_t lsn, sisl::io_blob&, logdev_key, std::error_condition status, void*) {
+            if (status) { on_journal_write_failed(status, lsn); }
+        });
     ulong lsn = to_repl_lsn(next_seq);
 
     auto position_in_cache = lsn % m_log_entry_cache.size();
@@ -190,9 +194,11 @@ void HomeRaftLogStore::write_at(ulong index, nuraft::ptr< nuraft::log_entry >& e
     // calls, but it is dangerous to set higher number.
     m_last_durable_lsn = -1;
 
-    auto const appended_seq =
-        m_log_store->append_async(sisl::io_blob{buf->data_begin(), uint32_cast(buf->size()), false /* is_aligned */},
-                                  nullptr /* cookie */, [buf](int64_t, sisl::io_blob&, logdev_key, void*) {});
+    auto const appended_seq = m_log_store->append_async(
+        sisl::io_blob{buf->data_begin(), uint32_cast(buf->size()), false /* is_aligned */}, nullptr /* cookie */,
+        [this, buf](int64_t lsn, sisl::io_blob&, logdev_key, std::error_condition status, void*) {
+            if (status) { on_journal_write_failed(status, lsn); }
+        });
     HS_REL_ASSERT_EQ(to_repl_lsn(appended_seq), static_cast< repl_lsn_t >(index),
                      "write_at appended lsn mismatch: expected {} actual {}", index, to_repl_lsn(appended_seq));
 
@@ -213,7 +219,11 @@ void HomeRaftLogStore::write_at(ulong index, nuraft::ptr< nuraft::log_entry >& e
 
 void HomeRaftLogStore::end_of_append_batch(ulong start, ulong cnt) {
     auto end_lsn = to_store_lsn(start + cnt - 1);
-    m_log_store->flush(end_lsn);
+    if (!m_log_store->flush(end_lsn)) {
+        REPL_STORE_LOG(ERROR, "end_of_append_batch could not flush start={} cnt={}, durable lsn stays at {}", start,
+                       cnt, to_repl_lsn(m_last_durable_lsn));
+        return;
+    }
     m_last_durable_lsn = end_lsn;
     REPL_STORE_LOG(TRACE, "end_of_append_batch flushed upto start={} cnt={} lsn={}", start, cnt, start + cnt - 1);
 }
@@ -376,10 +386,7 @@ bool HomeRaftLogStore::compact(ulong compact_lsn) {
     return true;
 }
 
-bool HomeRaftLogStore::flush() {
-    m_log_store->flush();
-    return true;
-}
+bool HomeRaftLogStore::flush() { return m_log_store->flush(); }
 
 ulong HomeRaftLogStore::last_durable_index() {
     m_last_durable_lsn = m_log_store->get_contiguous_completed_seq_num(m_last_durable_lsn);
@@ -398,5 +405,15 @@ void HomeRaftLogStore::wait_for_log_store_ready() {
 }
 
 void HomeRaftLogStore::set_last_durable_lsn(repl_lsn_t lsn) { m_last_durable_lsn = to_store_lsn(lsn); }
+
+void HomeRaftLogStore::on_journal_write_failed(std::error_condition status, int64_t lsn) {
+    // NuRaft takes an appended batch as durable once end_of_append_batch() returns, and that call cannot report a
+    // failure: a follower acks the batch to the leader right then, a leader counts it towards a commit. This lsn
+    // will never be written (see LogDev::flush()), and fault containment could not take back an ack, so the member
+    // stops here. Replication runs these callbacks within the flush, under the flush lock end_of_append_batch()
+    // takes, so the member stops before end_of_append_batch() returns for a batch whose flush fails here.
+    HS_REL_ASSERT(false, "logdev={} logstore={} lsn={}: journal flush failed, error={}", m_logdev_id, m_logstore_id,
+                  lsn, status.message());
+}
 
 } // namespace homestore
