@@ -208,6 +208,24 @@ TEST_F(PDevTest, OrderlyChunkOpsWithRestart) {
     restart();
 }
 
+TEST_F(PDevTest, FailedChunkCreateFreesItsSlot) {
+    auto const pdev_size = m_first_data_pdev->data_size();
+    m_data_chunks.push_back(m_first_data_pdev->create_chunk(0u, 0u, pdev_size / 2, 0u));
+
+    LOGINFO("Step 1: Create a chunk the pdev has no room for");
+    EXPECT_THROW(m_first_data_pdev->create_chunk(1u, 0u, pdev_size, 1u), std::out_of_range);
+
+    LOGINFO("Step 2: The next chunk takes the slot the failed creation had taken");
+    m_data_chunks.push_back(m_first_data_pdev->create_chunk(2u, 0u, pdev_size / 4, 2u));
+    EXPECT_EQ(m_data_chunks[1]->slot_number(), m_data_chunks[0]->slot_number() + 1);
+
+    LOGINFO("Step 3: Remove it, which writes the slot bitmap again, and restart to load what was written");
+    m_first_data_pdev->remove_chunk(m_data_chunks[1]);
+    restart();
+    ASSERT_EQ(m_data_chunks.size(), 1u);
+    EXPECT_EQ(m_data_chunks[0]->chunk_id(), 0u);
+}
+
 TEST_F(PDevTest, RandomChunkOpsWithRestart) {
     static constexpr uint32_t max_iterations = 1000;
 
