@@ -323,6 +323,10 @@ shared< Chunk > PhysicalDev::create_chunk(uint32_t chunk_id, uint32_t vdev_id, u
         cinfo->~chunk_info();
         hs_utils::iobuf_free(buf, sisl::buftag::superblk);
     } catch (std::out_of_range const& e) {
+        // No room on this pdev: free the slot taken above. Nothing was written to it, and left set, the next write of
+        // the bitmap (another chunk's creation or removal) would persist it, so load_chunks() would find a slot with no
+        // chunk info in it and assert on its checksum.
+        m_chunk_info_slots->reset_bit(cslot);
         cinfo->~chunk_info();
         hs_utils::iobuf_free(buf, sisl::buftag::superblk);
         throw e;
