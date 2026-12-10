@@ -109,6 +109,9 @@ logstore_seq_num_t home_log_store::write_and_flush(logstore_seq_num_t seq_num, c
     if (seq_num > m_next_lsn.load(std::memory_order_relaxed)) m_next_lsn.store(seq_num + 1, std::memory_order_relaxed);
     auto ret = write_async(seq_num, b, nullptr /* cookie */, nullptr /* cb */);
     m_logdev->flush_under_guard();
+    // With no callback, nothing else would report a failed write. Ask its record, not flush(): flush() answers for
+    // everything pending in the logdev, other writes included.
+    if (!m_records.status(seq_num).is_completed) { ret = -1; }
     decr_pending_request_num();
     return ret;
 }

@@ -1212,6 +1212,35 @@ TEST_F(LogStoreTest, FlushSync) {
 #endif
 }
 
+TEST_F(LogStoreTest, FlushWithNothingLeftToWriteSucceeds) {
+    LOGINFO("Step 1: Reinit with no records -- this test issues its own single write directly");
+    this->init(0);
+    auto* log_store = this->raw_log_store(0);
+
+    LOGINFO("Step 2: Write one record and flush it");
+    bool io_memory{false};
+    const auto lsn = log_store->get_contiguous_issued_seq_num(-1) + 1;
+    auto* d = SampleLogStoreClient::prepare_data(lsn, io_memory);
+    std::promise< std::error_condition > status_promise;
+    auto status_future = status_promise.get_future();
+    log_store->write_async(lsn, {uintptr_cast(d), d->total_size(), false}, nullptr,
+                           [&status_promise, d, io_memory](logstore_seq_num_t, const sisl::io_blob&, logdev_key,
+                                                           std::error_condition status, void*) {
+                               if (io_memory) {
+                                   iomanager.iobuf_free(uintptr_cast(d));
+                               } else {
+                                   std::free(voidptr_cast(d));
+                               }
+                               status_promise.set_value(status);
+                           });
+    ASSERT_TRUE(log_store->flush());
+    ASSERT_EQ(status_future.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+    ASSERT_FALSE(bool(status_future.get()));
+
+    LOGINFO("Step 3: A flush with nothing left to write must not report a failure");
+    ASSERT_TRUE(log_store->flush());
+}
+
 #ifdef _PRERELEASE
 TEST_F(LogStoreTest, FlushIOErrorPropagatesToCallback) {
     LOGINFO("Step 1: Reinit with no records -- this test issues its own single write directly");
@@ -1244,7 +1273,7 @@ TEST_F(LogStoreTest, FlushIOErrorPropagatesToCallback) {
                                }
                                status_promise.set_value(status);
                            });
-    log_store->flush();
+    ASSERT_FALSE(log_store->flush()) << "a flush whose journal write failed must report it";
 
     LOGINFO("Step 4: The callback must fire with a failure status -- pre-fix, it would never fire at all");
     auto const wait_status = status_future.wait_for(std::chrono::seconds(30));
@@ -1259,8 +1288,8 @@ TEST_F(LogStoreTest, FlushIOErrorPropagatesToCallback) {
     ASSERT_EQ(log_store->get_contiguous_completed_seq_num(-1), lsn - 1)
         << "a failed write must never be retried/completed internally";
 
-    LOGINFO("Step 6: Later writes must still go through normally -- one failed flush must not wedge the "
-            "log store -- but the hole at lsn must persist even once a later lsn is durably completed");
+    LOGINFO("Step 6: Replay stops at the group that failed, so nothing written to this logdev after it would "
+            "survive a restart: a later write must fail too, and the flush must say so");
     bool io_memory2{false};
     const auto next_lsn = lsn + 1;
     auto* d2 = SampleLogStoreClient::prepare_data(next_lsn, io_memory2);
@@ -1276,12 +1305,22 @@ TEST_F(LogStoreTest, FlushIOErrorPropagatesToCallback) {
                                }
                                next_status_promise.set_value(status);
                            });
-    log_store->flush();
+    ASSERT_FALSE(log_store->flush()) << "a flush after a failed journal write must report a failure";
     ASSERT_EQ(next_status_future.wait_for(std::chrono::seconds(30)), std::future_status::ready)
-        << "the write after a failed flush must still complete normally";
-    ASSERT_FALSE(bool(next_status_future.get())) << "expected success on the write after the failed flush";
-    ASSERT_EQ(log_store->get_contiguous_completed_seq_num(-1), lsn - 1)
-        << "the failed lsn is a permanent hole -- a later lsn completing must not paper over it";
+        << "the write after a failed flush must still be completed";
+    ASSERT_TRUE(bool(next_status_future.get())) << "a write after a failed journal write must fail too";
+    ASSERT_EQ(log_store->get_contiguous_completed_seq_num(-1), lsn - 1) << "the failed lsn is a permanent hole";
+
+    LOGINFO("Step 7: write_and_flush has no callback, so it must report the failure itself");
+    bool io_memory3{false};
+    auto* d3 = SampleLogStoreClient::prepare_data(next_lsn + 1, io_memory3);
+    auto const ret = log_store->write_and_flush(next_lsn + 1, {uintptr_cast(d3), d3->total_size(), false});
+    if (io_memory3) {
+        iomanager.iobuf_free(uintptr_cast(d3));
+    } else {
+        std::free(voidptr_cast(d3));
+    }
+    ASSERT_EQ(ret, -1) << "write_and_flush must report a write it could not flush";
 }
 
 // Regression test for LogDev::on_flush_completion()'s callback-firing loop: it iterates req_map (every
@@ -1387,7 +1426,7 @@ TEST_F(LogStoreTest, WriteSyncThenRead) {
 
             bool io_memory{false};
             auto* d = SampleLogStoreClient::prepare_data(i, io_memory);
-            tmp_log_store->write_and_flush(i, {uintptr_cast(d), d->total_size(), false});
+            auto const ret = tmp_log_store->write_and_flush(i, {uintptr_cast(d), d->total_size(), false});
             LOGINFO("Written sync data for LSN -> {}", i);
 
             if (io_memory) {
@@ -1395,6 +1434,7 @@ TEST_F(LogStoreTest, WriteSyncThenRead) {
             } else {
                 std::free(voidptr_cast(d));
             }
+            ASSERT_NE(ret, -1) << "write_and_flush could not flush lsn=" << store_id << ":" << i;
 
             auto b = tmp_log_store->read_sync(i);
             auto* tl = r_cast< test_log_data const* >(b.bytes());

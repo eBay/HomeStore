@@ -124,6 +124,7 @@ public:
      *
      * @param seq_num: Seq number to write to
      * @param b : Blob of data
+     * @return -1 if the write could not be flushed
      */
     logstore_seq_num_t write_and_flush(logstore_seq_num_t seq_num, const sisl::io_blob& b);
 

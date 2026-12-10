@@ -509,7 +509,7 @@ bool LogDev::flush() {
     auto new_idx = m_log_idx.load(std::memory_order_acquire) - 1;
     if (m_last_flush_idx >= new_idx) {
         THIS_LOGDEV_LOG(TRACE, "Log idx {} is just flushed", new_idx);
-        return false;
+        return !m_flush_error;
     }
 
     // the amount of logs which one logGroup can flush has a upper limit. here we want to make sure all the logs
@@ -530,6 +530,13 @@ bool LogDev::flush() {
             return false;
         } else {
             HS_REL_ASSERT_GE((sz - lg->actual_data_size()), 0, "size {} lg size {}", sz, lg->actual_data_size());
+        }
+        if (m_flush_error) {
+            // Nothing written after a failed group would be replayed (see m_flush_error), so this group fails too,
+            // without taking journal space: the failed group must stay the last thing in the journal.
+            lg->m_log_dev_offset = INVALID_OFFSET;
+            on_flush_completion(lg, m_flush_error);
+            continue;
         }
         off_t offset = m_vdev_jd->alloc_next_append_blk(lg->header()->total_size());
         lg->m_log_dev_offset = offset;
@@ -557,14 +564,15 @@ bool LogDev::flush() {
         if (error) {
             THIS_LOGDEV_LOG(ERROR, "Fail to sync write to journal vde , error code {} : {}", error.value(),
                             error.message());
-            on_flush_completion(lg, std::make_error_condition(std::errc::io_error));
-            return false;
+            m_flush_error = error.default_error_condition();
+            on_flush_completion(lg, m_flush_error);
+            continue;
         }
 
         on_flush_completion(lg);
     }
 
-    return true;
+    return !m_flush_error;
 }
 
 void LogDev::on_flush_completion(LogGroup* lg, std::error_condition status) {

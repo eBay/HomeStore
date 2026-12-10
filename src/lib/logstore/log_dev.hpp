@@ -772,7 +772,9 @@ private:
     void assert_next_pages(log_stream_reader& lstream);
 
     /// @brief force to flush the log device
-    /// @return whether real flush is done
+    /// @return false if not all that is pending could be flushed: the logdev is not ready, a concurrent append has not
+    /// written its record yet, or a journal write failed (this one or an earlier one, see m_flush_error); true
+    /// otherwise, also when nothing was left to flush
     bool flush();
 
     bool can_flush_in_this_thread();
@@ -799,6 +801,9 @@ private:
     logdev_key m_last_flush_ld_key{0, 0}; // Left interval of the last flush, 0 indicates the very beginning of logdev
     logid_t m_last_truncate_idx{-1};      // Logdev truncate up to this idx
     crc32_t m_last_crc{INVALID_CRC32_VALUE};
+    // The error of the first journal write that failed, kept for good (guarded by m_flush_mtx): replay stops at the
+    // group that failed, so nothing written after it would survive a restart, and flush() fails every later group.
+    std::error_condition m_flush_error;
 
     // LogDev Info block related fields
     std::mutex m_meta_mutex;
