@@ -1255,7 +1255,7 @@ TEST_F(LogStoreTest, FlushIOErrorPropagatesToCallback) {
     freq.set_percent(100);
     flip::FlipCondition dont_care_cond;
     fc->create_condition("", flip::Operator::DONT_CARE, (int)1, &dont_care_cond);
-    fc->inject_noreturn_flip("simulate_log_flush_error", {dont_care_cond}, freq);
+    fc->inject_noreturn_flip("simulate_log_flush_error", std::array< flip::FlipCondition, 1 >{dont_care_cond}, freq);
 
     LOGINFO("Step 3: Issue one write with a status-aware callback and force a flush");
     bool io_memory{false};
@@ -1339,7 +1339,7 @@ TEST_F(LogStoreTest, FlushIOErrorPropagatesToEveryRequestInGroup) {
     freq.set_percent(100);
     flip::FlipCondition dont_care_cond;
     fc->create_condition("", flip::Operator::DONT_CARE, (int)1, &dont_care_cond);
-    fc->inject_noreturn_flip("simulate_log_flush_error", {dont_care_cond}, freq);
+    fc->inject_noreturn_flip("simulate_log_flush_error", std::array< flip::FlipCondition, 1 >{dont_care_cond}, freq);
 
     LOGINFO("Step 3: Issue several writes without flushing in between, so a single flush() batches all of "
             "them into one LogGroup, then force that one flush to fail");
