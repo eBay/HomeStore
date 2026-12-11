@@ -174,6 +174,7 @@ void home_log_store::on_write_completion(logstore_req* req, const logdev_key& ld
         // lsn 2 and 3 to the same as lsn 4(tail_lsn).when truncation is shecduled, the safe truncation ld_key of this
         // logstore will be the m_trunc_key of lsn 4, which will keep LogGroup 1 from being removed.
         trunc_key = m_records.at(m_tail_lsn).m_trunc_key;
+        m_out_of_order_seen.store(true, std::memory_order_relaxed);
     }
 
     atomic_update_max(m_next_lsn, req->seq_num + 1, std::memory_order_acquire);
@@ -195,6 +196,7 @@ void home_log_store::on_log_found(logstore_seq_num_t seq_num, const logdev_key& 
         trunc_key = flush_ld_key;
     } else {
         trunc_key = m_records.at(m_tail_lsn).m_trunc_key;
+        m_out_of_order_seen.store(true, std::memory_order_relaxed);
     }
 
     // Create the mapping between seq_num and log dev key
@@ -257,7 +259,7 @@ bool home_log_store::truncate(logstore_seq_num_t upto_lsn, bool in_memory_trunca
         logdev_key empty_ld_key;
         m_records.create_and_complete(upto_lsn, logstore_record(empty_ld_key, empty_ld_key));
     } else {
-        m_trunc_ld_key = m_records.at(upto_lsn).m_trunc_key;
+        m_trunc_ld_key = safe_trunc_key(upto_lsn);
         THIS_LOGSTORE_LOG(TRACE, "Truncating logstore upto lsn={} , m_trunc_ld_key index {} offset {}", upto_lsn,
                           m_trunc_ld_key.idx, m_trunc_ld_key.dev_offset);
     }
@@ -266,6 +268,25 @@ bool home_log_store::truncate(logstore_seq_num_t upto_lsn, bool in_memory_trunca
     if (!in_memory_truncate_only) { m_logdev->truncate(); }
     decr_pending_request_num();
     return true;
+}
+
+// The key the log device may truncate up to once this store is truncated to upto_lsn: every record above upto_lsn
+// must stay readable. A record's m_trunc_key is the log group of a record at or above its own lsn (its own group when
+// it was the tail, the tail's key when it came in below it), so the earliest key among the records above upto_lsn is
+// exactly the earliest group still needed. upto_lsn's own key alone isn't: with lsns written out of order, lsn 3 can
+// sit in group G1, lsn 5 in G2 and lsn 2 in G3, so lsn 2 inherits lsn 5's key G2, and truncating up to lsn 2 freed G1
+// with lsn 3 in it (a later read of lsn 3 asked for an offset below the device's start). Stores written in order skip
+// the scan: there the keys only grow with the lsn.
+logdev_key home_log_store::safe_trunc_key(logstore_seq_num_t upto_lsn) {
+    logdev_key key = m_records.at(upto_lsn).m_trunc_key;
+    if (!m_out_of_order_seen.load(std::memory_order_relaxed)) { return key; }
+    m_records.foreach_all_completed(upto_lsn + 1, [&key](int64_t, logstore_record const& rec) -> bool {
+        // fill_gap()'s placeholders hold no data and carry an invalid key (idx -1); taking it would stop the device
+        // from truncating at all.
+        if (rec.m_trunc_key.is_valid() && rec.m_trunc_key.idx < key.idx) { key = rec.m_trunc_key; }
+        return true;
+    });
+    return key;
 }
 
 std::tuple< logstore_seq_num_t, logdev_key, logstore_seq_num_t > home_log_store::truncate_info() const {

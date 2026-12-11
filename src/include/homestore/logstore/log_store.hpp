@@ -285,6 +285,9 @@ public:
     void stop();
 
 private:
+    // The key the log device may truncate up to once this store is truncated to upto_lsn (log_store.cpp).
+    logdev_key safe_trunc_key(logstore_seq_num_t upto_lsn);
+
     logstore_id_t m_store_id;
     std::shared_ptr< LogDev > m_logdev;
     sisl::StreamTracker< logstore_record > m_records;
@@ -302,6 +305,9 @@ private:
     LogStoreServiceMetrics& m_metrics;
 
     logdev_key m_trunc_ld_key{0, 0};
+    // A record arrived (written or replayed) below the tail at least once: truncation keys then need a scan (see
+    // safe_trunc_key()). Stores written in order (RAFT's) never set it.
+    std::atomic< bool > m_out_of_order_seen{false};
     // Serializes truncate(); see the lock order note there.
     std::mutex m_truncate_mtx;
 
