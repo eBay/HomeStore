@@ -136,9 +136,14 @@ void IndexService::start() {
 void IndexService::write_sb(uint32_t ordinal) {
     if (is_stopping()) return;
     incr_pending_request_num();
-    std::unique_lock lg(m_index_map_mtx);
-    auto const it = m_ordinal_index_map.find(ordinal);
-    if (it != m_ordinal_index_map.cend()) { it->second->update_sb(); }
+    std::shared_ptr< IndexTableBase > tbl;
+    {
+        // update_sb() may write the superblock, a synchronous metablk IO; don't hold the table map lock across it
+        std::unique_lock lg(m_index_map_mtx);
+        auto const it = m_ordinal_index_map.find(ordinal);
+        if (it != m_ordinal_index_map.cend()) { tbl = it->second; }
+    }
+    if (tbl) { tbl->update_sb(); }
     decr_pending_request_num();
 }
 
@@ -354,11 +359,14 @@ bool IndexBuffer::is_in_down_buffers(const IndexBufferPtr& buf) {
 
 MetaIndexBuffer::MetaIndexBuffer(superblk< index_table_sb >& sb) : IndexBuffer{nullptr, blk_id{}}, m_sb{sb} {
     m_is_meta_buf = true;
+    // Recovery builds its journal placeholders on an empty superblock and sets their ordinal itself
+    if (!sb.is_empty()) { m_index_ordinal = sb->ordinal; }
 }
 
 MetaIndexBuffer::MetaIndexBuffer(shared< MetaIndexBuffer > const& other) :
         IndexBuffer{nullptr, blk_id{}}, m_sb{other->m_sb} {
     m_is_meta_buf = true;
+    m_index_ordinal = other->m_index_ordinal;
     m_bytes = hs_utils::iobuf_alloc(m_sb.size(), sisl::buftag::metablk, meta_service().align_size());
     copy_sb_to_buf();
 }

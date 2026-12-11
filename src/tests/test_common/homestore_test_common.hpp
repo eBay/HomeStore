@@ -281,9 +281,11 @@ public:
         LOGDEBUG("Flip {} set", flip_name);
     }
 
-    void remove_flip(const std::string flip_name) {
-        m_fc.remove_flip(flip_name);
+    // Returns the number of flips removed, 0 if none was set or its count was used up
+    uint32_t remove_flip(const std::string flip_name) {
+        auto const removed = m_fc.remove_flip(flip_name);
         LOGDEBUG("Flip {} removed", flip_name);
+        return removed;
     }
 #endif
 
