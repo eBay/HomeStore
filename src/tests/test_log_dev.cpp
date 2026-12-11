@@ -539,6 +539,19 @@ TEST_F(OutOfOrderTruncateTest, TruncateKeepsAHigherLsnWrittenToAnOlderGroup) {
     restart_and_read_3_and_5();
 }
 
+// A gap filled above the truncation point (fill_gap() leaves a placeholder with an invalid key) must not stop the
+// device truncating: it still frees groups 0 and 1, and only those.
+TEST_F(OutOfOrderTruncateTest, AFilledGapAboveTheTruncationPointIsSkipped) {
+    create_store();
+    write_out_of_order();
+    m_store->fill_gap(4);
+    m_store->truncate(2);
+    logstore_service().device_truncate();
+    ASSERT_EQ(get_last_truncate_idx(m_logdev_id), k_group_of_lsn_3);
+    read_verify(m_store, 3);
+    read_verify(m_store, 5);
+}
+
 // The same, with the truncation keys rebuilt by replay after a restart (on_log_found computes them the same way).
 TEST_F(OutOfOrderTruncateTest, TruncateAfterRestartKeepsAHigherLsnWrittenToAnOlderGroup) {
     create_store();

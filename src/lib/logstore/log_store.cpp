@@ -281,7 +281,9 @@ logdev_key home_log_store::safe_trunc_key(logstore_seq_num_t upto_lsn) {
     logdev_key key = m_records.at(upto_lsn).m_trunc_key;
     if (!m_out_of_order_seen.load(std::memory_order_relaxed)) { return key; }
     m_records.foreach_all_completed(upto_lsn + 1, [&key](int64_t, logstore_record const& rec) -> bool {
-        if (rec.m_trunc_key.idx < key.idx) { key = rec.m_trunc_key; }
+        // fill_gap()'s placeholders hold no data and carry an invalid key (idx -1); taking it would stop the device
+        // from truncating at all.
+        if (rec.m_trunc_key.is_valid() && rec.m_trunc_key.idx < key.idx) { key = rec.m_trunc_key; }
         return true;
     });
     return key;
