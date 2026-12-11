@@ -14,6 +14,7 @@
  *
  *********************************************************************************/
 
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -473,6 +474,78 @@ TEST_F(LogDevTest, TruncateAfterRestart) {
     LOGINFO("Step 7: call log dev truncate again and read verify")
     logstore_service().device_truncate();
     read_all_verify(log_store);
+}
+
+// A store written out of order (as HomeBlocks' CRAFT journal is), one flush and so one log group per lsn: lsns
+// 0, 1, 3, 5, 2 land in groups 0..4. lsn 2 came in below the tail, so it inherits the tail's (lsn 5's) truncation key,
+// group 3. Truncating the store up to lsn 2 must still keep group 2, where lsn 3 is: the device used to be truncated up
+// to group 3. The bytes stay in place until the chunk is reused, so reads went on working, until a restart replayed
+// the journal from group 3 and lsn 3 was gone.
+class OutOfOrderTruncateTest : public LogDevTest {
+protected:
+    static constexpr std::array< logstore_seq_num_t, 5 > k_write_order{0, 1, 3, 5, 2};
+    static constexpr logid_t k_group_of_lsn_3{2};
+
+    logdev_id_t m_logdev_id{0};
+    std::shared_ptr< home_log_store > m_store;
+
+    void create_store() {
+        m_logdev_id = logstore_service().create_new_logdev(flush_mode_t::EXPLICIT);
+        s_max_flush_multiple = logstore_service().get_logdev(m_logdev_id)->get_flush_size_multiple();
+        m_store = logstore_service().create_new_log_store(m_logdev_id, false /* append_mode */);
+    }
+
+    void write_out_of_order() {
+        for (auto lsn : k_write_order) {
+            insert_sync(m_store, lsn); // write_and_flush: one log group each
+        }
+    }
+
+    void restart() {
+        auto const store_id = m_store->get_store_id();
+        std::promise< bool > p;
+        auto starting_cb = [&]() {
+            logstore_service().open_logdev(m_logdev_id, flush_mode_t::EXPLICIT);
+            sisl::async::detach_then(logstore_service().open_log_store(m_logdev_id, store_id, false /* append_mode */),
+                                     [&](auto store) {
+                                         m_store = store;
+                                         p.set_value(true);
+                                     });
+        };
+        start_homestore(true /* restart */, starting_cb);
+        p.get_future().get();
+    }
+
+    void truncate_to_2_and_check() {
+        m_store->truncate(2);
+        logstore_service().device_truncate();
+        ASSERT_LE(get_last_truncate_idx(m_logdev_id), k_group_of_lsn_3)
+            << "the device was truncated past the group holding lsn 3";
+        read_verify(m_store, 3);
+        read_verify(m_store, 5);
+    }
+
+    void restart_and_read_3_and_5() {
+        restart();
+        read_verify(m_store, 3);
+        read_verify(m_store, 5);
+    }
+};
+
+TEST_F(OutOfOrderTruncateTest, TruncateKeepsAHigherLsnWrittenToAnOlderGroup) {
+    create_store();
+    write_out_of_order();
+    truncate_to_2_and_check();
+    restart_and_read_3_and_5();
+}
+
+// The same, with the truncation keys rebuilt by replay after a restart (on_log_found computes them the same way).
+TEST_F(OutOfOrderTruncateTest, TruncateAfterRestartKeepsAHigherLsnWrittenToAnOlderGroup) {
+    create_store();
+    write_out_of_order();
+    restart();
+    truncate_to_2_and_check();
+    restart_and_read_3_and_5();
 }
 
 TEST_F(LogDevTest, TruncateAcrossMultipleStores) {
