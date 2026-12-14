@@ -78,8 +78,9 @@ public:
         COUNTER_INCREMENT(m_metrics, free_blk_size_in_cp, size);
         COUNTER_INCREMENT(m_metrics, free_blk_cnt_in_cp, 1);
 
-        if (m_dirty_buf_exceed_cb && (cnt > get_free_blk_cnt_limit() || sz > get_free_blk_size_limit())) {
-            m_dirty_buf_exceed_cb(cnt);
+        // Only a blkalloc (hs) cp releases free blks; an index cp here never resets the count and re-fires per free.
+        if (m_free_blks_exceed_cb && (cnt > get_free_blk_cnt_limit() || sz > get_free_blk_size_limit())) {
+            m_free_blks_exceed_cb(cnt);
         }
     }
 
