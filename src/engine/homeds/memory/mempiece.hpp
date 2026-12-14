@@ -541,6 +541,7 @@ public:
         auto temp_size{size};
 #endif
         while (size != 0) {
+            const uint32_t size_before{size};
             const bool found{find_index(offset, old_ind, &new_ind)};
             if (found) {
                 auto& mp{m_list[new_ind]};
@@ -577,6 +578,11 @@ public:
                 offset += size;
                 size = 0;
             }
+            // A zero-size piece makes an iteration advance by 0, so the loop would spin forever holding m_mtx
+            // (seen in prod as both btree write threads stuck here, CP stuck in 'preparing'). Fail with the evidence.
+            HS_REL_ASSERT(size < size_before,
+                          "insert_missing_pieces made no progress: offset_in={} size_in={} offset={} size={} {}",
+                          offset_in, size_in, offset, size, to_string());
             old_ind = new_ind;
         }
 #ifndef NDEBUG
