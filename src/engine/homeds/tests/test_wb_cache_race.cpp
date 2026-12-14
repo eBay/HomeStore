@@ -157,6 +157,71 @@ TEST_F(CacheBufRaceTest, InsertMissingPiecesRaceFreeUnderConcurrentSetMemvec) {
 }
 
 // ============================================================================
+// MemVector::insert_missing_pieces must always make progress (SDSTOR-26770)
+// ============================================================================
+//
+// A zero-size piece at the requested offset used to make the loop advance by 0 and spin forever while holding the
+// MemVector lock (both btree write threads wedged, CP stuck in "preparing"). It must now abort instead, in release
+// builds too. Sizes are multiples of engine.min_io_size (8192 by default) as MemPiece stores them in those units.
+
+class MemVectorInsertMissingTest : public ::testing::Test {
+protected:
+    static constexpr uint32_t kSz{8192};
+    using missing_t = std::vector< std::pair< uint32_t, uint32_t > >;
+
+    // Complete the reads the way BlkStore::read does, so the destructor sees no unfilled hole.
+    static void fill_holes(MemVector& mv, const missing_t& missing) {
+        for (const auto& [off, sz] : missing) {
+            mv.update_missing_piece(off, sz, static_cast< uint8_t* >(std::malloc(sz)), [] {});
+        }
+    }
+};
+
+TEST_F(MemVectorInsertMissingTest, EmptyBufferReportsWholeRangeMissing) {
+    MemVector mv;
+    missing_t missing;
+    mv.insert_missing_pieces(0, kSz, missing);
+    ASSERT_EQ(missing.size(), 1u);
+    EXPECT_EQ(missing[0], std::make_pair(0u, kSz));
+    EXPECT_EQ(mv.npieces(), 1u);
+    fill_holes(mv, missing);
+}
+
+TEST_F(MemVectorInsertMissingTest, LoadedPieceReportsNothingMissing) {
+    MemVector mv;
+    mv.push_back(MemPiece{static_cast< uint8_t* >(std::malloc(kSz)), kSz, 0});
+    missing_t missing;
+    mv.insert_missing_pieces(0, kSz, missing);
+    EXPECT_TRUE(missing.empty());
+    EXPECT_EQ(mv.npieces(), 1u);
+}
+
+TEST_F(MemVectorInsertMissingTest, ExistingHoleIsReportedNotDuplicated) {
+    MemVector mv;
+    mv.push_back(MemPiece{nullptr, kSz, 0});
+    missing_t missing;
+    mv.insert_missing_pieces(0, kSz, missing);
+    ASSERT_EQ(missing.size(), 1u);
+    EXPECT_EQ(missing[0], std::make_pair(0u, kSz));
+    EXPECT_EQ(mv.npieces(), 1u);
+    fill_holes(mv, missing);
+}
+
+TEST_F(MemVectorInsertMissingTest, ZeroSizePieceAbortsInsteadOfSpinning) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    // Before the fix this never returned. The assert text goes to the sisl log sinks (file/stdout), not stderr, so the
+    // death test checks that the process dies rather than matching the message.
+    EXPECT_DEATH(
+        {
+            MemVector mv;
+            mv.push_back(MemPiece{nullptr, 0, 0});
+            missing_t missing;
+            mv.insert_missing_pieces(0, kSz, missing);
+        },
+        "");
+}
+
+// ============================================================================
 // Race B — writeback_req::m_mem
 // ============================================================================
 //
