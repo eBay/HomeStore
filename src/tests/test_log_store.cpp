@@ -1264,13 +1264,14 @@ TEST_F(LogStoreTest, FlushIOErrorPropagatesToCallback) {
     std::promise< std::error_condition > status_promise;
     auto status_future = status_promise.get_future();
     log_store->write_async(lsn, {uintptr_cast(d), d->total_size(), false}, nullptr,
-                           [&status_promise, d, io_memory](logstore_seq_num_t, const sisl::io_blob&, logdev_key,
+                           [&status_promise, d, io_memory](logstore_seq_num_t, const sisl::io_blob&, logdev_key ld_key,
                                                            std::error_condition status, void*) {
                                if (io_memory) {
                                    iomanager.iobuf_free(uintptr_cast(d));
                                } else {
                                    std::free(voidptr_cast(d));
                                }
+                               EXPECT_EQ(ld_key.dev_offset, INVALID_OFFSET) << "a failed write was written nowhere";
                                status_promise.set_value(status);
                            });
     ASSERT_FALSE(log_store->flush()) << "a flush whose journal write failed must report it";
@@ -1296,13 +1297,15 @@ TEST_F(LogStoreTest, FlushIOErrorPropagatesToCallback) {
     std::promise< std::error_condition > next_status_promise;
     auto next_status_future = next_status_promise.get_future();
     log_store->write_async(next_lsn, {uintptr_cast(d2), d2->total_size(), false}, nullptr,
-                           [&next_status_promise, d2, io_memory2](logstore_seq_num_t, const sisl::io_blob&, logdev_key,
-                                                                  std::error_condition status, void*) {
+                           [&next_status_promise, d2, io_memory2](logstore_seq_num_t, const sisl::io_blob&,
+                                                                  logdev_key ld_key, std::error_condition status,
+                                                                  void*) {
                                if (io_memory2) {
                                    iomanager.iobuf_free(uintptr_cast(d2));
                                } else {
                                    std::free(voidptr_cast(d2));
                                }
+                               EXPECT_EQ(ld_key.dev_offset, INVALID_OFFSET) << "a failed write was written nowhere";
                                next_status_promise.set_value(status);
                            });
     ASSERT_FALSE(log_store->flush()) << "a flush after a failed journal write must report a failure";

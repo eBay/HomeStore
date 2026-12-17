@@ -562,9 +562,12 @@ bool LogDev::flush() {
         }
 #endif
         if (error) {
-            THIS_LOGDEV_LOG(ERROR, "Fail to sync write to journal vde , error code {} : {}", error.value(),
-                            error.message());
+            THIS_LOGDEV_LOG(ERROR, "Fail to sync write to journal vde at offset {}, error code {} : {}",
+                            lg->m_log_dev_offset, error.value(), error.message());
             m_flush_error = error.default_error_condition();
+            // Nothing was written at that offset, so, like the groups that fail after it (above), this group's
+            // callbacks get INVALID_OFFSET rather than an offset that looks real.
+            lg->m_log_dev_offset = INVALID_OFFSET;
             on_flush_completion(lg, m_flush_error);
             continue;
         }
