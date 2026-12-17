@@ -91,8 +91,8 @@ void SoloReplDev::write_journal(repl_req_ptr_t rreq) {
         [this, rreq](int64_t lsn, sisl::io_blob&, homestore::logdev_key, std::error_condition status, void*) mutable {
             // A flush failure means this entry was never durably written, so skip the commit-driving side
             // effects below (they'd treat non-durable data as committed). Solo has no peer to fall back on
-            // and this lsn is a permanent hole, so there is no way to retry from here -- escalate the same
-            // way HomeRaftLogStore does.
+            // and this lsn is a permanent hole, so there is no way to retry from here: contain the fault if the
+            // embedder registered for it, otherwise stop.
             if (status) {
                 auto const reason = fmt::format("group_id={} lsn={}: SoloReplDev journal write failed, error={}",
                                                 boost::uuids::to_string(m_group_id), lsn, status.message());
@@ -100,6 +100,9 @@ void SoloReplDev::write_journal(repl_req_ptr_t rreq) {
                 if (hs()->has_fc_service()) {
                     hs()->fc_service().trigger_fc(FaultContainmentEvent::ENTER, static_cast< void* >(&m_group_id),
                                                   reason);
+                    // Containment takes the group out of service, but this request still needs an answer: without
+                    // one, its caller would wait forever. Its blocks were never committed, so a restart frees them.
+                    m_listener->on_error(ReplServiceError::DRIVE_WRITE_ERROR, rreq->header(), rreq->key(), rreq);
                 } else {
                     HS_REL_ASSERT(false, "{}", reason);
                 }
