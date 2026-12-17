@@ -414,6 +414,18 @@ bool home_log_store::rollback(logstore_seq_num_t to_lsn) {
         {
             std::unique_lock lg = m_logdev->flush_guard();
             if (m_tail_lsn + 1 < m_next_lsn.load()) {
+                // Once the log dev has failed a journal write, these writes can never complete (see LogDev::flush()),
+                // and waiting for them would never end. Give up after one flush (do_flush is still set from the pass
+                // that ran it), so the writes it reaches fail through their callbacks first.
+                if (do_flush && m_logdev->flush_failed()) {
+                    THIS_LOGSTORE_LOG(ERROR,
+                                      "Rollback to {} failed: the log dev failed a journal write, so lsns {} to {} can "
+                                      "never be written",
+                                      to_lsn, m_tail_lsn.load(std::memory_order_relaxed) + 1,
+                                      m_next_lsn.load(std::memory_order_relaxed) - 1);
+                    decr_pending_request_num();
+                    return false;
+                }
                 // We should flush any outstanding writes before we proceed with rollback
                 THIS_LOGSTORE_LOG(INFO,
                                   "Rollback is issued while while there are some oustanding writes, tail_lsn={}, "

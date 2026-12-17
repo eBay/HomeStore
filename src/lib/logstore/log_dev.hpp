@@ -720,6 +720,10 @@ public:
     /// @brief do flush under the protection of flush guard
     bool flush_under_guard();
 
+    /// @return true once a journal write has failed: no later write to this log dev can succeed (see m_flush_error).
+    /// Call it under flush_guard(), which guards it.
+    bool flush_failed() const { return bool(m_flush_error); }
+
     ///////////////// Getters ///////////////////////
     LogDevMetadata& log_dev_meta() { return m_logdev_meta; }
     logdev_id_t get_id() const { return m_logdev_id; }

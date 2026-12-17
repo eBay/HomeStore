@@ -1373,6 +1373,59 @@ TEST_F(LogStoreTest, FlushIOErrorPropagatesToEveryRequestInGroup) {
         ASSERT_TRUE(bool(status_futures[i].get())) << "write at index " << i << " expected a failure status";
     }
 }
+
+// rollback() flushes the writes beyond the tail before it rolls back. append_async() takes its lsn before the write, so
+// once that write fails, the tail never reaches it: rollback() must fail, not flush and retry forever.
+TEST_F(LogStoreTest, RollbackFailsAfterFailedAppend) {
+    LOGINFO("Step 1: Create an append-mode log store on a log dev of its own");
+    auto const logdev_id = logstore_service().create_new_logdev(flush_mode_t::EXPLICIT);
+    auto log_store = logstore_service().create_new_log_store(logdev_id, true /* append_mode */);
+    auto append = [&log_store](logstore_seq_num_t lsn) {
+        auto status_promise = std::make_shared< std::promise< std::error_condition > >();
+        auto status_future = status_promise->get_future();
+        bool io_memory{false};
+        auto* d = SampleLogStoreClient::prepare_data(lsn, io_memory);
+        log_store->append_async({uintptr_cast(d), d->total_size(), false}, nullptr,
+                                [status_promise, d, io_memory](logstore_seq_num_t, const sisl::io_blob&, logdev_key,
+                                                               std::error_condition status, void*) {
+                                    if (io_memory) {
+                                        iomanager.iobuf_free(uintptr_cast(d));
+                                    } else {
+                                        std::free(voidptr_cast(d));
+                                    }
+                                    status_promise->set_value(status);
+                                });
+        return status_future;
+    };
+
+    LOGINFO("Step 2: Append two records and flush them");
+    auto first = append(0);
+    auto second = append(1);
+    ASSERT_TRUE(log_store->flush());
+    ASSERT_EQ(first.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+    ASSERT_FALSE(bool(first.get()));
+    ASSERT_EQ(second.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+    ASSERT_FALSE(bool(second.get()));
+    auto const tail_lsn = log_store->get_contiguous_completed_seq_num(-1);
+
+    LOGINFO("Step 3: Fail the journal write of a third append");
+    flip::FlipClient* fc = iomgr_flip::client_instance();
+    flip::FlipFrequency freq;
+    freq.set_count(1);
+    freq.set_percent(100);
+    flip::FlipCondition dont_care_cond;
+    fc->create_condition("", flip::Operator::DONT_CARE, (int)1, &dont_care_cond);
+    fc->inject_noreturn_flip("simulate_log_flush_error", std::array< flip::FlipCondition, 1 >{dont_care_cond}, freq);
+    auto third = append(2);
+    ASSERT_FALSE(log_store->flush());
+    fc->remove_flip("simulate_log_flush_error");
+    ASSERT_EQ(third.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+    ASSERT_TRUE(bool(third.get()));
+
+    LOGINFO("Step 4: Rolling back below the tail must fail, and leave the store as it was");
+    ASSERT_FALSE(log_store->rollback(tail_lsn - 1));
+    ASSERT_EQ(log_store->get_contiguous_completed_seq_num(-1), tail_lsn);
+}
 #endif
 
 TEST_F(LogStoreTest, DeleteMultipleLogStores) {

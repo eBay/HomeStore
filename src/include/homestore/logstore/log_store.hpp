@@ -241,7 +241,8 @@ public:
      *
      * @param to_lsn Sequence number back which logs are to be rollbacked
      * the to_lsn will be the tail_lsn after rollback.
-     * @return True on success
+     * @return True on success. False if to_lsn is out of range, or if writes beyond the tail are outstanding and the
+     * log dev has failed a journal write: they can never complete.
      */
     bool rollback(logstore_seq_num_t to_lsn);
 
