@@ -531,24 +531,17 @@ std::string IndexWBCache::to_string_dag_bufs(DagMap& dags, cp_id_t cp_id) {
     return str;
 }
 
+// Called after buf (which is discarded by recovery) is removed from its up buffer. If that was the last dependency of
+// the up buffer, queue the up buffer for repair. The up buffer keeps its own up link (and its ancestor keeps counting
+// it) until the up buffer is actually repaired, because the repair can change its links (e.g. split it) and the
+// ancestors have to be repaired after that, in dependency order. See the pruned pass in recover().
 void IndexWBCache::prune_up_buffers(IndexBufferPtr const& buf, std::vector< IndexBufferPtr >& pruned_bufs_to_repair) {
-    auto up_buf = buf->m_up_buffer;
-    auto grand_up_buf = up_buf->m_up_buffer;
-    if (!up_buf || !up_buf->m_wait_for_down_buffers.testz()) { return; }
+    auto const up_buf = buf->m_up_buffer;
+    if (!up_buf || up_buf->is_meta_buf() || !up_buf->m_wait_for_down_buffers.testz()) { return; }
 
-    // if up buffer has up buffer, then we need to decrement its wait_for_down_buffers
     LOGINFOMOD(wbcache, "\n\npruning up_buffer due to zero dependency of child\n up buffer {}\n buffer {}",
                up_buf->to_string(), buf->to_string());
-    update_up_buffer_counters(up_buf);
-
     pruned_bufs_to_repair.push_back(up_buf);
-    if (grand_up_buf && !grand_up_buf->is_meta_buf() && grand_up_buf->m_wait_for_down_buffers.testz()) {
-        LOGTRACEMOD(
-            wbcache,
-            "\nadding grand_buffer to repair list due to zero dependency of child\n grand buffer {}\n buffer {}",
-            grand_up_buf->to_string(), buf->to_string());
-        pruned_bufs_to_repair.push_back(grand_up_buf);
-    }
 }
 
 void IndexWBCache::recover(sisl::byte_view sb) {
@@ -827,9 +820,17 @@ void IndexWBCache::recover(sisl::byte_view sb) {
     // adjusted. This can happen when a child is merged and its right sibling is flushed before the parent is flushed.
     // And during recovery, we prune the node and keep the deleted child and keep the parent as is.
     // We need to call repair_links directly on them as the recovery_buf() path will not trigger it.
+    // Only after a pruned buf is repaired, release it from its up buffer through recover_buf(), so that every ancestor
+    // whose last dependency it was is repaired after it (repairing a buf can split it and thus change the links its
+    // ancestors have to be repaired against).
     for (auto const& buf : pruned_bufs_to_repair) {
         LOGTRACEMOD(wbcache, "pruned buf {} is repaired", buf->to_string());
         index_service().repair_index_node(buf->m_index_ordinal, buf);
+        if (buf->m_up_buffer) {
+            LOGTRACEMOD(wbcache, "recover up buffer {} of repaired pruned buf {}", buf->m_up_buffer->to_string(),
+                        buf->to_string());
+            recover_buf(buf->m_up_buffer);
+        }
     }
 
     for (auto const& buf : deleted_bufs) {
@@ -871,26 +872,6 @@ void IndexWBCache::recover(sisl::byte_view sb) {
 void IndexWBCache::parent_recover(IndexBufferPtr const& buf) {
     index_service().parent_recover(buf->m_index_ordinal, buf);
 }
-// if buf->m_wait_for_down_buffers.testz() is true (which means that it has  no dependency on any other buffer) then we
-// can decrement the wait_for_down_buffers of its up buffer. If the up buffer has up buffer, then we need to decrement
-// its wait_for_down_buffers. If the up buffer of up buffer has wait_for_down_buffers as 0, then we need to decrement
-// its wait_for_down_buffers. This process continues until we reach the root buffer. If the root buffer has
-// wait_for_down_buffers as 0, then we need to decrement its wait_for_down_buffers.
-void IndexWBCache::update_up_buffer_counters(IndexBufferPtr const& buf) {
-    if (buf == nullptr || !buf->m_wait_for_down_buffers.testz() || buf->m_up_buffer == nullptr) {
-        LOGINFOMOD(wbcache, "Finish decrementing wait_for_down_buffers\n");
-        return;
-    }
-    auto grand_buf = buf->m_up_buffer;
-    LOGINFOMOD(wbcache,
-               "Decrementing wait_for_down_buffers due to zero dependency of child for grand_buffer {} up_buffer {}, "
-               "Keep going up",
-               grand_buf->to_string(), buf->to_string());
-    grand_buf->remove_down_buffer(buf);
-    buf->m_up_buffer = nullptr;
-    update_up_buffer_counters(grand_buf);
-}
-
 void IndexWBCache::recover_buf(IndexBufferPtr const& buf) {
     if (!buf->m_wait_for_down_buffers.decrement_testz()) {
         // TODO: remove the buf_>m_up_buffer from down_buffers list of buf->m_up_buffer
