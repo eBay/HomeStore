@@ -192,6 +192,8 @@ private:
     sisl::urcu_scoped_ptr< repl_dev_stage_t > m_stage;
 
     std::mutex m_config_mtx;
+    // The state nuraft reads at its start (read_state()) and keeps: request_snapshot() sets it. Under m_config_mtx.
+    nuraft::ptr< nuraft::srv_state > m_raft_state;
     superblk< raft_repl_dev_superblk > m_rd_sb; // Superblk where we store the state machine etc
     json_superblk m_raft_config_sb;             // Raft Context and Config data information stored
     mutable std::shared_mutex m_sb_lock;        // Lock to protect staged sb and persisting sb
@@ -412,6 +414,8 @@ public:
      */
     void trigger_snapshot_creation(repl_lsn_t compact_lsn, bool wait_for_commit) override;
 
+    bool request_snapshot() override;
+
 #if 0
     /**
      * Truncates the replication log by providing a specified number of reserved entries.
@@ -473,6 +477,7 @@ protected:
     nuraft::ptr< nuraft::cluster_config > load_config() override;
     void save_config(const nuraft::cluster_config& config) override;
     void save_state(const nuraft::srv_state& state) override;
+    void save_state_locked(const nuraft::srv_state& state); // under m_config_mtx
     nuraft::ptr< nuraft::srv_state > read_state() override;
     nuraft::ptr< nuraft::log_store > load_log_store() override;
     int32_t server_id() override;

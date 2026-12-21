@@ -373,8 +373,11 @@ public:
         LOGINFOMOD(replication, "[Replica={}] Apply snapshot term={} idx={}", g_helper->replica_num(),
                    s->get_last_log_term(), s->get_last_log_idx());
         m_last_snapshot = context;
+        m_snapshots_applied.fetch_add(1);
         return true;
     }
+
+    uint64_t snapshots_applied() const { return m_snapshots_applied.load(); }
 
     shared< snapshot_context > last_snapshot() override {
         std::lock_guard< std::mutex > lock(m_snapshot_lock);
@@ -599,6 +602,7 @@ private:
     uint64_t last_committed_lsn{0};
     std::shared_ptr< snapshot_context > m_last_snapshot{nullptr};
     std::mutex m_snapshot_lock;
+    std::atomic< uint64_t > m_snapshots_applied{0};
     bool zombie_{false};
 };
 

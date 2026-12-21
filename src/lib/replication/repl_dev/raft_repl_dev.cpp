@@ -2376,6 +2376,10 @@ void RaftReplDev::save_config(const nuraft::cluster_config& config) {
 
 void RaftReplDev::save_state(const nuraft::srv_state& state) {
     std::unique_lock lg{m_config_mtx};
+    save_state_locked(state);
+}
+
+void RaftReplDev::save_state_locked(const nuraft::srv_state& state) {
     // Use NuRaft's native binary serialization
     auto buf = state.serialize();
     std::vector< uint8_t > byte_array(static_cast< const uint8_t* >(buf->data_begin()),
@@ -2399,6 +2403,7 @@ nuraft::ptr< nuraft::srv_state > RaftReplDev::read_state() {
 
     if (js["state"].empty() && js["nuraft_state"].empty()) {
         RD_LOGI(NO_TRACE_ID, "No existing state found, using default state");
+        m_raft_state = state;
         return state;
     }
 
@@ -2436,7 +2441,27 @@ nuraft::ptr< nuraft::srv_state > RaftReplDev::read_state() {
             RD_LOGE(NO_TRACE_ID, "State data in legacy JSON object format is corrupted, using default state");
         }
     }
+    m_raft_state = state;
     return state;
+}
+
+bool RaftReplDev::request_snapshot() {
+    if (is_leader()) {
+        RD_LOGW(NO_TRACE_ID, "Snapshot requested on the leader: ignored");
+        return false;
+    }
+    std::unique_lock lg{m_config_mtx};
+    if (!m_raft_state) {
+        RD_LOGW(NO_TRACE_ID, "Snapshot requested before the raft server read its state: ignored");
+        return false;
+    }
+    if (m_raft_state->is_receiving_snapshot()) return true; // asked already, or one is arriving
+    // nuraft reads the flag on its own threads (atomic) and clears it, saving the state, once the snapshot's last
+    // object is in.
+    m_raft_state->set_receiving_snapshot(true);
+    save_state_locked(*m_raft_state);
+    RD_LOGI(NO_TRACE_ID, "Snapshot requested: appends are denied until the leader's snapshot is installed");
+    return true;
 }
 
 nuraft::ptr< nuraft::log_store > RaftReplDev::load_log_store() { return m_data_journal; }

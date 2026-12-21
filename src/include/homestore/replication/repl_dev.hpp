@@ -711,6 +711,16 @@ public:
     // create a snapshot manually and try to compact logs upto compact_lsn
     virtual void trigger_snapshot_creation(repl_lsn_t compact_lsn, bool wait_for_commit) = 0;
 
+    // On a follower: asks the leader for its last snapshot, though this member's log may be current. The member denies
+    // appends from then on, telling the leader it is receiving a snapshot; the leader then sends the last one it has,
+    // and the member takes appends again once it installed it. nuraft sends a snapshot only if it covers the member's
+    // last log index, and the member installs only one above its commit: the leader takes one after the request
+    // (trigger_snapshot_creation()) once something committed since, and until then logs that it has none to send.
+    // For a state machine whose state lives partly outside the log and fell behind it. Persisted: a restart before the
+    // snapshot arrives asks again. On install the member's commit moves up to the snapshot's index, and the entries
+    // after it follow as appends do. False on the leader, or where unsupported.
+    virtual bool request_snapshot() { return false; }
+
     // add a data rpc service named request_name with request_handler
     virtual bool add_data_rpc_service(std::string const& request_name,
                                       data_service_request_handler_t const& request_handler) = 0;

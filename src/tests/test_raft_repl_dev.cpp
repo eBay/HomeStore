@@ -1504,6 +1504,55 @@ TEST_F(RaftReplDevTest, Schedule_Snapshot_Creation) {
     g_helper->sync_for_cleanup_start();
 }
 
+// A follower whose log is current asks for the leader's snapshot (request_snapshot()): it denies appends from then on.
+// The leader commits more with the other follower and takes a snapshot, which covers the follower's log and is above
+// its commit; the follower installs it and takes appends again. The leader refuses to ask.
+TEST_F(RaftReplDevTest, Request_Snapshot) {
+    LOGINFO("Homestore replica={} setup completed", g_helper->replica_num());
+    g_helper->sync_for_test_start();
+
+    this->write_on_leader(100, true /* wait_for_commit on all replicas */);
+    uint64_t applied = 0;
+    if (g_helper->replica_num() == 0) {
+        auto repl_dev = std::dynamic_pointer_cast< RaftReplDev >(dbs_[0]->device());
+        ASSERT_TRUE(repl_dev->is_leader());
+        EXPECT_FALSE(repl_dev->request_snapshot()) << "the leader has nothing to ask for";
+    }
+    if (g_helper->replica_num() == 1) {
+        auto repl_dev = std::dynamic_pointer_cast< RaftReplDev >(dbs_[0]->device());
+        applied = dbs_[0]->snapshots_applied();
+        ASSERT_TRUE(repl_dev->request_snapshot());
+        EXPECT_TRUE(repl_dev->request_snapshot()) << "asked already";
+    }
+
+    g_helper->sync_for_verify_start(); // replica 1 asked: its log and commit stay where they are
+    if (g_helper->replica_num() == 0) {
+        // nuraft sends a snapshot that covers the member's log, and the member installs only one above its commit:
+        // one taken after more entries committed, here with replica 2.
+        auto repl_dev = std::dynamic_pointer_cast< RaftReplDev >(dbs_[0]->device());
+        auto const frozen = repl_dev->get_last_commit_lsn();
+        this->write_on_leader(10, true /* wait for its own commits */);
+        ASSERT_GT(repl_dev->get_last_commit_lsn(), frozen);
+        repl_dev->trigger_snapshot_creation(-1, false /* wait_for_commit */); // the snapshot replica 1 gets
+        ASSERT_NE(dbs_[0]->last_snapshot(), nullptr);
+    }
+    if (g_helper->replica_num() == 1) {
+        auto repl_dev = std::dynamic_pointer_cast< RaftReplDev >(dbs_[0]->device());
+        test_common::wait_deadline const deadline{"the requested snapshot"};
+        while (dbs_[0]->snapshots_applied() == applied || repl_dev->raft_server()->is_receiving_snapshot()) {
+            deadline.check(fmt::format("applied={} receiving={}", dbs_[0]->snapshots_applied(),
+                                       repl_dev->raft_server()->is_receiving_snapshot()));
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        LOGINFO("Replica 1 installed the snapshot it asked for");
+    }
+    // Appends flow to it again.
+    this->write_on_leader(50, true /* wait_for_commit on all replicas */);
+    LOGINFO("Validate all data written so far by reading them");
+    this->validate_data();
+    g_helper->sync_for_cleanup_start();
+}
+
 int main(int argc, char* argv[]) {
     int parsed_argc = argc;
     char** orig_argv = argv;
