@@ -2336,6 +2336,198 @@ TEST_F(IndexCrashPrunedAncestorRepairTest, RootRepairedBeforePrunedEdgeInteriorR
     ASSERT_NO_FATAL_FAILURE(verify_recovered_and_reloaded_tree(s.persisted_keys));
 }
 
+// Interior merges are needed to leave a level-2 root with only its edge child.
+struct IndexCrashPrunedRootCollapseTest : public IndexCrashPrunedAncestorRepairTest {
+    IndexCrashPrunedRootCollapseTest() { this->max_merge_level_ = 2; }
+
+protected:
+    struct CollapseShape {
+        bnodeid_t r_id{empty_bnodeid};
+        bnodeid_t c0_id{empty_bnodeid};
+        bnodeid_t l_id{empty_bnodeid};
+        uint64_t l_first_key{0};
+        uint64_t next_key{0};
+        std::vector< uint64_t > keys;
+    };
+
+    // Persists a level-2 root R with no entries whose only (edge) child C0 is a level-1 node with room for one more
+    // child, and whose first leaf L is full.
+    void build_collapsible_root(CollapseShape& s) {
+        static constexpr uint32_t max_shaping_ops{10000};
+        s.next_key = key_step;
+
+        LOGINFO("Step 1: ascending inserts until root R is level 2");
+        for (uint32_t i = 0; (i < max_shaping_ops) && (root()->level() < 2); ++i) {
+            ASSERT_NO_FATAL_FAILURE(insert_key(s.next_key));
+            s.keys.push_back(s.next_key);
+            s.next_key += key_step;
+        }
+        ASSERT_EQ(root()->level(), 2u);
+        s.r_id = root()->node_id();
+
+        // A merge only pulls right siblings into a minimal child, so drain R's first child until it merges with the
+        // edge.
+        LOGINFO("Step 2: remove the smallest keys until R's children merge and R is left with only its edge child");
+        for (uint32_t i = 0; (i < max_shaping_ops) && (root()->total_entries() > 0); ++i) {
+            ASSERT_FALSE(s.keys.empty());
+            ASSERT_NO_FATAL_FAILURE(remove_key(s.keys.front(), true /* expect_found */));
+            s.keys.erase(s.keys.begin());
+        }
+        ASSERT_EQ(root()->node_id(), s.r_id) << "R must not have collapsed yet";
+        ASSERT_EQ(root()->level(), 2u);
+        ASSERT_EQ(root()->total_entries(), 0u);
+        s.c0_id = edge_id(root());
+        auto const c0 = node(s.c0_id);
+        ASSERT_EQ(c0->level(), 1u);
+        ASSERT_LT(c0->total_entries(), max_keys - 1) << "C0 must have room for the split of L";
+
+        LOGINFO("Step 3: fill C0's first leaf L with in-between keys");
+        s.l_id = nth_child_id(c0, 0);
+        s.l_first_key = node(s.l_id)->get_first_key< K >().key();
+        for (uint64_t k = s.l_first_key + 1; node(s.l_id)->total_entries() < max_keys; ++k) {
+            ASSERT_LT(k - s.l_first_key, key_step) << "ran out of keys while filling L";
+            ASSERT_NO_FATAL_FAILURE(insert_key(k));
+            s.keys.push_back(k);
+        }
+        ASSERT_EQ(nth_child_id(node(s.c0_id), 0), s.l_id);
+        test_common::HSTestHelper::trigger_cp(true);
+    }
+
+    // Crash CP: txn1 collapses R into C0, txn2 splits L into new N with the given crash flip armed. Returns the key that
+    // was inserted to split L.
+    void collapse_and_split_first_leaf(CollapseShape const& s, std::string const& crash_flip, uint64_t& split_key) {
+        LOGINFO("Step 4 (crash CP): remove a missing key to collapse R into C0, then split L with flip {}", crash_flip);
+        ASSERT_NO_FATAL_FAILURE(remove_key(s.next_key, false /* expect_found */));
+        ASSERT_EQ(root()->node_id(), s.c0_id) << "R must have collapsed into C0";
+        this->set_basic_flip(crash_flip);
+        split_key = s.l_first_key + max_keys;
+        ASSERT_NO_FATAL_FAILURE(insert_key(split_key));
+        auto const n_id = node(s.l_id)->next_bnode();
+        ASSERT_EQ(nth_child_id(node(s.c0_id), 1), n_id) << "L must have split";
+        LOGINFO("Crash CP node ids: R={} C0={} L={} N={}", s.r_id, s.c0_id, s.l_id, n_id);
+        test_common::HSTestHelper::trigger_cp(false);
+        this->wait_for_crash_recovery(true);
+    }
+
+    void verify_collapse_rolled_back(CollapseShape const& s, std::vector< uint64_t > const& keys) {
+        LOGINFO("Step 5: the uncommitted collapse is rolled back, R is still the root");
+        ASSERT_EQ(this->m_bt->root_node_id(), s.r_id);
+        ASSERT_EQ(nth_child_id(root(), 0), s.c0_id);
+        ASSERT_NO_FATAL_FAILURE(verify_recovered_and_reloaded_tree(keys));
+        ASSERT_EQ(this->m_bt->root_node_id(), s.r_id);
+    }
+};
+
+// A root collapse that is not committed in the crashed CP must not be published by repairing C0, the child the
+// collapse promoted. The previous CP leaves root R (level 2) with no entries and only its edge child C0 (level 1). In
+// the crash CP:
+//   txn1: collapse R            -> journal (meta, in place C0)  C0 becomes the root, R's blk free is deferred to the CP
+//   txn2: split full L under C0 -> journal (C0, L, [N])
+// Recovery DAG: meta <- C0 <- L <- N. C0 is never written, so neither is the meta buffer nor R's free: the persisted
+// root is still R, with C0 as its edge child. C0 must be repaired as an ordinary child of R; publishing it as the root
+// would leak R's blk.
+//
+// Here N carries the crash flag, so N is pruned, L is queued for repair and C0 is released after L's repair.
+TEST_F(IndexCrashPrunedRootCollapseTest, UncommittedRootCollapseNotPublishedByPrunedRepair) {
+    CollapseShape s;
+    ASSERT_NO_FATAL_FAILURE(build_collapsible_root(s));
+    uint64_t split_key{0};
+    ASSERT_NO_FATAL_FAILURE(collapse_and_split_first_leaf(s, "crash_flush_on_split_at_right_child", split_key));
+    // split_key went to L or N, neither of which was written, so it is expected to be lost.
+    ASSERT_NO_FATAL_FAILURE(verify_collapse_rolled_back(s, s.keys));
+}
+
+// Same as above, but C0 carries the crash flag: N and L are both written, so N is committed, L is in pending_bufs and
+// C0 is released by the pending pass (recover_buf(L) -> C0).
+TEST_F(IndexCrashPrunedRootCollapseTest, UncommittedRootCollapseNotPublishedByPendingRepair) {
+    CollapseShape s;
+    ASSERT_NO_FATAL_FAILURE(build_collapsible_root(s));
+    uint64_t split_key{0};
+    ASSERT_NO_FATAL_FAILURE(collapse_and_split_first_leaf(s, "crash_flush_on_split_at_parent", split_key));
+    // L and N were written, and repairing C0 links N, so split_key survives.
+    auto keys = s.keys;
+    keys.push_back(split_key);
+    ASSERT_NO_FATAL_FAILURE(verify_collapse_rolled_back(s, keys));
+}
+
+// Same uncommitted collapse, but repairing C0 splits it, so R has to be repaired after C0 to link C0's new right
+// sibling. The previous CP leaves R with no entries and C0 full (9 leaves L0..L8, L0 full). In the crash CP:
+//   remove: collapse R into C0, then reduce L4, L5, L6 to 1 key each
+//   remove: merge L4, L5, L6 into L4 (L5, L6 freed)        -> C0 has 7 children
+//   insert: split L0 into L0 + N0                           -> C0 has 8 children
+//   insert: fill L4 and split it into L4 + N4 (crash flag)  -> C0 has 9 children
+// N4 is the last dirty buf and L4 waits for it, so N0 and L0 are written before the crash, while N4 (not counting the
+// root transition preflush), L4, C0 and the meta buffer are not. Recovery discards the merge and N4, so repairing C0
+// walks L0, N0, L1..L8: 10 children, one more than C0 can hold.
+TEST_F(IndexCrashPrunedRootCollapseTest, UncommittedRootCollapseRepairSplitRepairsPersistedRoot) {
+    static constexpr uint32_t max_shaping_ops{10000};
+    static constexpr uint32_t first_merged_leaf{4};
+    CollapseShape s;
+    ASSERT_NO_FATAL_FAILURE(build_collapsible_root(s));
+
+    LOGINFO("Step 4: ascending inserts until C0 is full");
+    for (uint32_t i = 0; (i < max_shaping_ops) && (node(s.c0_id)->total_entries() < max_keys); ++i) {
+        ASSERT_NO_FATAL_FAILURE(insert_key(s.next_key));
+        s.keys.push_back(s.next_key);
+        s.next_key += key_step;
+    }
+    ASSERT_EQ(root()->node_id(), s.r_id);
+    ASSERT_EQ(root()->total_entries(), 0u);
+    ASSERT_EQ(edge_id(root()), s.c0_id);
+    ASSERT_EQ(node(s.c0_id)->total_entries(), max_keys);
+    ASSERT_EQ(nth_child_id(node(s.c0_id), 0), s.l_id);
+    ASSERT_EQ(node(s.l_id)->total_entries(), max_keys);
+    std::array< bnodeid_t, 3 > merged_ids;
+    for (uint32_t i = 0; i < merged_ids.size(); ++i) {
+        merged_ids[i] = nth_child_id(node(s.c0_id), first_merged_leaf + i);
+        ASSERT_GE(node(merged_ids[i])->total_entries(), 2u);
+    }
+    test_common::HSTestHelper::trigger_cp(true);
+
+    LOGINFO("Step 5 (crash CP): collapse R into C0, then reduce the leaves to be merged to 1 key each");
+    for (auto it = merged_ids.rbegin(); it != merged_ids.rend(); ++it) {
+        while (node(*it)->total_entries() > 1) {
+            ASSERT_NO_FATAL_FAILURE(remove_key(node(*it)->get_last_key< K >().key(), true /* expect_found */));
+        }
+    }
+    ASSERT_EQ(root()->node_id(), s.c0_id) << "R must have collapsed into C0";
+
+    LOGINFO("Step 6 (crash CP): merge the leaves into {}", merged_ids[0]);
+    ASSERT_NO_FATAL_FAILURE(remove_key(node(merged_ids[0])->get_first_key< K >().key(), true /* expect_found */));
+    ASSERT_EQ(node(s.c0_id)->total_entries(), max_keys - 2) << "the 3 leaves must have merged into one";
+    ASSERT_EQ(nth_child_id(node(s.c0_id), first_merged_leaf), merged_ids[0]);
+    ASSERT_EQ(node(merged_ids[0])->total_entries(), 2u);
+
+    LOGINFO("Step 7 (crash CP): split L0");
+    auto const l0_split_key = s.l_first_key + max_keys;
+    ASSERT_NO_FATAL_FAILURE(insert_key(l0_split_key));
+    auto const n0_id = nth_child_id(node(s.c0_id), 1);
+    ASSERT_EQ(node(s.l_id)->next_bnode(), n0_id) << "L0 must have split";
+
+    LOGINFO("Step 8 (crash CP): fill {} and split it with the crash flag on its new node", merged_ids[0]);
+    auto const l4 = node(merged_ids[0]);
+    auto const fill_begin = l4->get_first_key< K >().key() + 1;
+    ASSERT_GT(l4->get_last_key< K >().key(), fill_begin + max_keys) << "not enough keys between the merged keys";
+    uint64_t fill_key{fill_begin};
+    while (node(merged_ids[0])->total_entries() < max_keys) {
+        ASSERT_NO_FATAL_FAILURE(insert_key(fill_key++));
+    }
+    this->set_basic_flip("crash_flush_on_split_at_right_child");
+    ASSERT_NO_FATAL_FAILURE(insert_key(fill_key));
+    auto const n4_id = node(merged_ids[0])->next_bnode();
+    // N0 sits right after L0, so L4 and N4 are one slot further right than before step 7.
+    ASSERT_EQ(nth_child_id(node(s.c0_id), first_merged_leaf + 2), n4_id) << "L4 must have split";
+    ASSERT_EQ(node(s.c0_id)->total_entries(), max_keys);
+    LOGINFO("Crash CP node ids: R={} C0={} L0={} N0={} L4={} L5={} L6={} N4={}", s.r_id, s.c0_id, s.l_id, n0_id,
+            merged_ids[0], merged_ids[1], merged_ids[2], n4_id);
+    test_common::HSTestHelper::trigger_cp(false);
+    this->wait_for_crash_recovery(true);
+
+    // The merge and the removals were not written, so the removed keys are back; the keys inserted into L4 are lost.
+    auto keys = s.keys;
+    keys.push_back(l0_split_key);
+    ASSERT_NO_FATAL_FAILURE(verify_collapse_rolled_back(s, keys));
+}
 #endif
 
 int main(int argc, char* argv[]) {
