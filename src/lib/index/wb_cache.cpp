@@ -928,12 +928,8 @@ void IndexWBCache::recover(sisl::byte_view sb) {
                 LOGTRACEMOD(wbcache, "Sanity check for index ordinal {} passed", index_ordinal);
             } else {
                 LOGERRORMOD(wbcache, "Sanity check for index ordinal {} failed", index_ordinal);
-#ifdef _PRELEASE
-                HS_DBG_ASSERT(true, "sanity failed: {}", ret);
-#else
                 // TODO: make this index table offline and let others work
                 HS_REL_ASSERT(0, "sanity failed: {}", ret);
-#endif
             }
         }
     }
