@@ -454,15 +454,16 @@ TEST_F(ReplDevDynamicTest, OneMemberRestart) {
     uint32_t member_in = num_replicas;
 
     g_helper->sync_for_test_start(num_members);
-    if (g_helper->replica_num() == 1) {
-        LOGINFO("Restart replica 1, ");
-        this->restart_replica(15);
-    }
+    // Replica 1 down for 30 s; the others wait 5 s for it to go.
+    this->restart_replica(1, 30 /* shutdown_delay_sec */);
     std::string task_id = "task_id";
     if (g_helper->replica_num() == 0) {
         // With existing raft repl dev group, write IO's, validate and call replace_member on leader.
         LOGINFO("Writing on leader num_io={} replica={}", num_io_entries, g_helper->replica_num());
         this->write_on_leader(num_io_entries, true /* wait_for_commit */);
+        // Past the response limit (replica 1 is down for 30 s), so the leader has stopped hearing from it.
+        std::this_thread::sleep_for(std::chrono::microseconds(RaftReplDev::peer_response_limit_us()) +
+                                    std::chrono::seconds(2));
 
         // While replica 1 is down, the voters left once replica 2 is a learner have no live majority: the move is
         // refused with QUORUM_NOT_MET, and resent until replica 1 is back.
@@ -470,15 +471,18 @@ TEST_F(ReplDevDynamicTest, OneMemberRestart) {
             replica_member_info out{g_helper->replica_id(member_out), ""};
             replica_member_info in{g_helper->replica_id(member_in), ""};
             auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+            uint32_t refused = 0;
             for (;;) {
                 auto result = sisl::async::sync_get(
                     hs()->repl_service().replace_member(db->device()->group_id(), task_id, out, in, 0));
                 if (result) break;
                 ASSERT_EQ(result.error(), ReplServiceError::QUORUM_NOT_MET) << result.error().message();
                 ASSERT_LT(std::chrono::steady_clock::now(), deadline) << "replica 1 never counted live again";
+                ++refused;
                 LOGINFO("replace_member refused while replica 1 is down, resending");
                 std::this_thread::sleep_for(std::chrono::seconds(1));
             }
+            ASSERT_GT(refused, 0u) << "the move was accepted while replica 1 was down";
         });
         std::this_thread::sleep_for(std::chrono::seconds(3));
     } else if (g_helper->replica_num() == member_in) {
@@ -557,6 +561,8 @@ TEST_F(ReplDevDynamicTest, ReplaceMemberVoterSilentOnShortLog) {
         auto repl_dev = std::dynamic_pointer_cast< RaftReplDev >(db->device());
         ASSERT_TRUE(repl_dev && repl_dev->get_replace_member_task_id().empty()) << "a replace task was recorded";
     }
+    // Replica 1 stays down until replica 0 has asked.
+    g_helper->sync_for_verify_start(num_members);
 
     if (g_helper->replica_num() == 1) { this->start_replica(1); }
     g_helper->sync_for_cleanup_start(num_members);
