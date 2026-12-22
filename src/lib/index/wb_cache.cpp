@@ -653,7 +653,10 @@ void IndexWBCache::recover(sisl::byte_view sb) {
     // recovery cp, C0 looks committed on the next recovery of the same journal. A committed collapse frees R, and freed
     // bufs are never flushed, so R can only carry the crashed cp id if recovery wrote it. Hence, before anything is
     // repaired, R is stamped on disk with the crashed cp id: the next recovery of the same journal then keeps rolling
-    // the collapse back, and treats R and the collapse children as not committed, as the first recovery did.
+    // the collapse back, and treats R and the collapse children as not committed, as the first recovery did. This
+    // only applies while the persisted root is not the crashed cp's final root: once the meta buffer is written, every
+    // root change of the crashed cp is committed, and the persisted root may itself be a node written in the crashed cp.
+    // This assumes the root in the superblock is only persisted by the meta buffer of the cp that changed it.
     auto link_uncommitted_collapse_children_to_persisted_root = [&]() {
         std::map< uint32_t, std::vector< IndexBufferPtr > > collapse_children;
         for (auto const& [_, buf] : bufs) {
@@ -673,6 +676,7 @@ void IndexWBCache::recover(sisl::byte_view sb) {
         auto const level = [](IndexBufferPtr const& buf) { return r_cast< persistent_hdr_t* >(buf->m_bytes)->level; };
         for (auto& [ordinal, children] : collapse_children) {
             BlkId const root_blkid{index_service().get_index_table(ordinal)->persisted_root_node_id()};
+            if (root_blkid == icp_ctx->recovered_root_id(ordinal)) { continue; } // the meta buffer was written
             auto const existing = bufs.find(root_blkid);
             auto root_buf = (existing != bufs.end()) ? existing->second
                                                      : std::make_shared< IndexBuffer >(nullptr, root_blkid);
@@ -694,7 +698,10 @@ void IndexWBCache::recover(sisl::byte_view sb) {
                 LOGINFOMOD(wbcache, "Stamp persisted root {} with crashed cp id to roll back the root collapse",
                            root_buf->to_string());
                 r_cast< persistent_hdr_t* >(root_buf->m_bytes)->modified_cp_id = icp_ctx->id();
-                m_vdev->sync_write(r_cast< const char* >(root_buf->m_bytes), m_node_size, root_buf->m_blkid);
+                auto const err =
+                    m_vdev->sync_write(r_cast< const char* >(root_buf->m_bytes), m_node_size, root_buf->m_blkid);
+                HS_REL_ASSERT(!err, "Failed to stamp persisted root {} to roll back the root collapse, error={}",
+                              root_buf->to_string(), err.message());
             }
             // Not committed by the stamp: R is repaired after its collapse children, which is idempotent.
             root_buf->m_dirtied_cp_id = -1;
@@ -1142,6 +1149,14 @@ void IndexWBCache::do_flush_one_buf(IndexCPContext* cp_ctx, IndexBufferPtr const
         } else {
             LOGTRACEMOD(wbcache, "Skipping flushing meta buf {} as it is not valid", buf->to_string());
         }
+#ifdef _PRERELEASE
+        if (iomgr_flip::instance()->test_flip("crash_flush_after_meta")) {
+            LOGINFO("Simulating crash after writing meta buf {}", buf->to_string());
+            hs()->crash_simulator().crash();
+            cp_ctx->complete(true);
+            return;
+        }
+#endif
         process_write_completion(cp_ctx, buf);
     } else if (buf->m_node_freed) {
         LOGTRACEMOD(wbcache, "cp {} Not flushing buf {} as it was freed, its here for merely dependency", cp_ctx->id(),

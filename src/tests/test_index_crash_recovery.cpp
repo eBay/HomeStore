@@ -2582,6 +2582,48 @@ TEST_F(IndexCrashPrunedRootCollapseTest, UncommittedRootCollapseRepairSplitSurvi
 #endif
 }
 
+// A committed collapse followed by a root split in the same CP: R collapses into C0, then C0 splits as the root, so
+// the new root S and C0 are both linked under the meta buffer. The crash comes right after the meta buffer is written,
+// so S is the persisted root and was written in the crashed CP, like a root stamped by an earlier rollback. The
+// collapse must not be rolled back, and S and its children must stay allocated.
+TEST_F(IndexCrashPrunedRootCollapseTest, CommittedRootCollapseThenRootSplitKeepsNewRoot) {
+    static constexpr uint32_t max_shaping_ops{10000};
+    CollapseShape s;
+    ASSERT_NO_FATAL_FAILURE(build_collapsible_root(s));
+
+    LOGINFO("Step 4 (crash CP): remove a missing key to collapse R into C0, then insert until C0 splits as the root");
+    ASSERT_NO_FATAL_FAILURE(remove_key(s.next_key, false /* expect_found */));
+    ASSERT_EQ(root()->node_id(), s.c0_id) << "R must have collapsed into C0";
+    for (uint32_t i = 0; (i < max_shaping_ops) && (root()->node_id() == s.c0_id); ++i) {
+        ASSERT_NO_FATAL_FAILURE(insert_key(s.next_key));
+        s.next_key += key_step;
+    }
+    auto const s_id = root()->node_id();
+    ASSERT_NE(s_id, s.c0_id) << "C0 must have split as the root";
+    ASSERT_EQ(root()->level(), 2u);
+    LOGINFO("Crash CP node ids: R={} C0={} S={}", s.r_id, s.c0_id, s_id);
+
+    this->set_basic_flip("crash_flush_after_meta");
+    hs()->crash_simulator().set_will_crash(true);
+    ASSERT_NO_FATAL_FAILURE(crash_and_recover(false /* second_crash */));
+    ASSERT_EQ(this->m_bt->root_node_id(), s_id);
+    // Only the keys of the previous CP are certain to be durable: leaves updated without a split are not ordered before
+    // the meta buffer.
+    ASSERT_NO_FATAL_FAILURE(verify_recovered_and_reloaded_tree(s.keys));
+    ASSERT_EQ(this->m_bt->root_node_id(), s_id);
+
+    auto const r = root();
+    std::vector< bnodeid_t > ids{r->node_id(), edge_id(r)};
+    for (uint32_t i = 0; i < r->total_entries(); ++i) {
+        ids.push_back(nth_child_id(r, i));
+    }
+    for (auto const id : ids) {
+        BlkId const blk{id};
+        ASSERT_TRUE(hs()->device_mgr()->get_chunk(blk.chunk_num())->blk_allocator()->is_blk_alloced_on_disk(blk, true))
+            << "node " << id << " is free on disk";
+    }
+}
+
 // Known issue, not fixed yet: if C0 absorbed its right siblings in the same CP as the collapse, C0 is dirtied before the
 // collapse with R as its up buffer, so the meta buffer created by the collapse has no down buffers and is written at the
 // start of the CP flush. The persisted root becomes C0 before C0 is written, and recovery keeps C0, as of the previous CP
