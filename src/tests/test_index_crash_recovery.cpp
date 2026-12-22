@@ -21,6 +21,7 @@
 #include <sisl/utility/enum.hpp>
 #include "common/homestore_config.hpp"
 #include "common/resource_mgr.hpp"
+#include "blkalloc/blk_allocator.h"
 #include "device/chunk.h"
 #include "device/virtual_dev.hpp"
 #include "test_common/homestore_test_common.hpp"
@@ -2352,7 +2353,7 @@ protected:
 
     // Persists a level-2 root R with no entries whose only (edge) child C0 is a level-1 node with room for one more
     // child, and whose first leaf L is full.
-    void build_collapsible_root(CollapseShape& s) {
+    void build_collapsible_root(CollapseShape& s, bool merge_in_crash_cp = false) {
         static constexpr uint32_t max_shaping_ops{10000};
         s.next_key = key_step;
 
@@ -2364,6 +2365,7 @@ protected:
         }
         ASSERT_EQ(root()->level(), 2u);
         s.r_id = root()->node_id();
+        if (merge_in_crash_cp) { test_common::HSTestHelper::trigger_cp(true); }
 
         // A merge only pulls right siblings into a minimal child, so drain R's first child until it merges with the
         // edge.
@@ -2390,12 +2392,27 @@ protected:
             s.keys.push_back(k);
         }
         ASSERT_EQ(nth_child_id(node(s.c0_id), 0), s.l_id);
-        test_common::HSTestHelper::trigger_cp(true);
+        if (!merge_in_crash_cp) { test_common::HSTestHelper::trigger_cp(true); }
+    }
+
+    // Crashes in the crash CP and recovers. With second_crash, the recovery CP is skipped and the process crashes again
+    // right after recovery, so the same journal is recovered again over the nodes the first recovery rewrote.
+    void crash_and_recover(bool second_crash) {
+        if (second_crash) { this->set_basic_flip("skip_cp_after_index_root_recovery"); }
+        test_common::HSTestHelper::trigger_cp(false);
+        this->wait_for_crash_recovery(true);
+        if (second_crash) {
+            LOGINFO("Crash again before the recovery CP, root={}", this->m_bt->root_node_id());
+            hs()->crash_simulator().set_will_crash(true);
+            hs()->crash_simulator().crash();
+            this->wait_for_crash_recovery(true);
+        }
     }
 
     // Crash CP: txn1 collapses R into C0, txn2 splits L into new N with the given crash flip armed. Returns the key that
     // was inserted to split L.
-    void collapse_and_split_first_leaf(CollapseShape const& s, std::string const& crash_flip, uint64_t& split_key) {
+    void collapse_and_split_first_leaf(CollapseShape const& s, std::string const& crash_flip, uint64_t& split_key,
+                                       bool second_crash = false) {
         LOGINFO("Step 4 (crash CP): remove a missing key to collapse R into C0, then split L with flip {}", crash_flip);
         ASSERT_NO_FATAL_FAILURE(remove_key(s.next_key, false /* expect_found */));
         ASSERT_EQ(root()->node_id(), s.c0_id) << "R must have collapsed into C0";
@@ -2405,9 +2422,10 @@ protected:
         auto const n_id = node(s.l_id)->next_bnode();
         ASSERT_EQ(nth_child_id(node(s.c0_id), 1), n_id) << "L must have split";
         LOGINFO("Crash CP node ids: R={} C0={} L={} N={}", s.r_id, s.c0_id, s.l_id, n_id);
-        test_common::HSTestHelper::trigger_cp(false);
-        this->wait_for_crash_recovery(true);
+        crash_and_recover(second_crash);
     }
+
+    void collapse_and_repair_split(bool second_crash);
 
     void verify_collapse_rolled_back(CollapseShape const& s, std::vector< uint64_t > const& keys) {
         LOGINFO("Step 5: the uncommitted collapse is rolled back, R is still the root");
@@ -2437,6 +2455,17 @@ TEST_F(IndexCrashPrunedRootCollapseTest, UncommittedRootCollapseNotPublishedByPr
     ASSERT_NO_FATAL_FAILURE(verify_collapse_rolled_back(s, s.keys));
 }
 
+// Recovery rewrites C0 with the crashed cp id. If the process crashes again before the recovery CP, C0 looks committed
+// when the same journal is recovered again, and the collapse must still be rolled back rather than published.
+TEST_F(IndexCrashPrunedRootCollapseTest, UncommittedRootCollapseRollbackSurvivesSecondCrash) {
+    CollapseShape s;
+    ASSERT_NO_FATAL_FAILURE(build_collapsible_root(s));
+    uint64_t split_key{0};
+    ASSERT_NO_FATAL_FAILURE(
+        collapse_and_split_first_leaf(s, "crash_flush_on_split_at_right_child", split_key, true /* second_crash */));
+    ASSERT_NO_FATAL_FAILURE(verify_collapse_rolled_back(s, s.keys));
+}
+
 // Same as above, but C0 carries the crash flag: N and L are both written, so N is committed, L is in pending_bufs and
 // C0 is released by the pending pass (recover_buf(L) -> C0).
 TEST_F(IndexCrashPrunedRootCollapseTest, UncommittedRootCollapseNotPublishedByPendingRepair) {
@@ -2459,7 +2488,7 @@ TEST_F(IndexCrashPrunedRootCollapseTest, UncommittedRootCollapseNotPublishedByPe
 // N4 is the last dirty buf and L4 waits for it, so N0 and L0 are written before the crash, while N4 (not counting the
 // root transition preflush), L4, C0 and the meta buffer are not. Recovery discards the merge and N4, so repairing C0
 // walks L0, N0, L1..L8: 10 children, one more than C0 can hold.
-TEST_F(IndexCrashPrunedRootCollapseTest, UncommittedRootCollapseRepairSplitRepairsPersistedRoot) {
+void IndexCrashPrunedRootCollapseTest::collapse_and_repair_split(bool second_crash) {
     static constexpr uint32_t max_shaping_ops{10000};
     static constexpr uint32_t first_merged_leaf{4};
     CollapseShape s;
@@ -2520,13 +2549,59 @@ TEST_F(IndexCrashPrunedRootCollapseTest, UncommittedRootCollapseRepairSplitRepai
     ASSERT_EQ(node(s.c0_id)->total_entries(), max_keys);
     LOGINFO("Crash CP node ids: R={} C0={} L0={} N0={} L4={} L5={} L6={} N4={}", s.r_id, s.c0_id, s.l_id, n0_id,
             merged_ids[0], merged_ids[1], merged_ids[2], n4_id);
-    test_common::HSTestHelper::trigger_cp(false);
-    this->wait_for_crash_recovery(true);
+    crash_and_recover(second_crash);
 
     // The merge and the removals were not written, so the removed keys are back; the keys inserted into L4 are lost.
     auto keys = s.keys;
     keys.push_back(l0_split_key);
     ASSERT_NO_FATAL_FAILURE(verify_collapse_rolled_back(s, keys));
+}
+
+TEST_F(IndexCrashPrunedRootCollapseTest, UncommittedRootCollapseRepairSplitRepairsPersistedRoot) {
+    collapse_and_repair_split(false /* second_crash */);
+}
+
+// Same as above, but the process crashes again before the recovery CP. The first recovery wrote C0, its split off
+// sibling and R with the crashed cp id, and recovering the same journal again must keep R as the root.
+TEST_F(IndexCrashPrunedRootCollapseTest, UncommittedRootCollapseRepairSplitSurvivesSecondCrash) {
+    collapse_and_repair_split(true /* second_crash */);
+#if 0
+    // Known issue, not fixed yet: blks allocated by recovery repair (here C0's split off sibling) are lost if the
+    // process crashes again before the recovery CP. The second recovery finds the sibling already written with the
+    // crashed cp id and does not allocate it again, so it stays free in the on-disk bitmap while R references it.
+    auto const r = root();
+    std::vector< bnodeid_t > children{edge_id(r)};
+    for (uint32_t i = 0; i < r->total_entries(); ++i) {
+        children.push_back(nth_child_id(r, i));
+    }
+    for (auto const id : children) {
+        BlkId const blk{id};
+        ASSERT_TRUE(hs()->device_mgr()->get_chunk(blk.chunk_num())->blk_allocator()->is_blk_alloced_on_disk(blk, true))
+            << "child " << id << " of the root is free on disk";
+    }
+#endif
+}
+
+// Known issue, not fixed yet: if C0 absorbed its right siblings in the same CP as the collapse, C0 is dirtied before the
+// collapse with R as its up buffer, so the meta buffer created by the collapse has no down buffers and is written at the
+// start of the CP flush. The persisted root becomes C0 before C0 is written, and recovery keeps C0, as of the previous CP
+// (a level-1 node with no edge), as the root.
+//   build: CP after R reaches level 2
+//   crash CP: merge R's children into C0, collapse R into C0, split L (crash flag on N, the last dirtied buffer)
+// Only the meta buffer and the merges' unreferenced new nodes are written before the crash, so the collapse must be
+// rolled back and the keys of the previous CP must be intact.
+TEST_F(IndexCrashPrunedRootCollapseTest, DISABLED_RootCollapseAfterMergeInSameCpNotPublishedBeforeChild) {
+    CollapseShape s;
+    ASSERT_NO_FATAL_FAILURE(build_collapsible_root(s, true /* merge_in_crash_cp */));
+    std::vector< uint64_t > committed_keys;
+    for (uint64_t k = key_step; k < s.next_key; k += key_step) {
+        committed_keys.push_back(k);
+    }
+    uint64_t split_key{0};
+    ASSERT_NO_FATAL_FAILURE(collapse_and_split_first_leaf(s, "crash_flush_on_split_at_right_child", split_key));
+    ASSERT_EQ(this->m_bt->root_node_id(), s.r_id);
+    ASSERT_NO_FATAL_FAILURE(verify_recovered_and_reloaded_tree(committed_keys));
+    ASSERT_EQ(this->m_bt->root_node_id(), s.r_id);
 }
 #endif
 

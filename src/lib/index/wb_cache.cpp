@@ -648,6 +648,12 @@ void IndexWBCache::recover(sisl::byte_view sb) {
     // off sibling. So link C0 under a buffer for R, as recovery handles any other uncommitted parent/child pair: R is
     // repaired (it was not written in the crashed cp) once C0 is, and C0's repair doesn't publish the root change. If
     // several roots collapsed in the crashed cp, each collapse child is linked under the next higher one.
+    //
+    // Recovery rewrites C0 (and its subtree) with the crashed cp id, so if the process crashes again before the
+    // recovery cp, C0 looks committed on the next recovery of the same journal. A committed collapse frees R, and freed
+    // bufs are never flushed, so R can only carry the crashed cp id if recovery wrote it. Hence, before anything is
+    // repaired, R is stamped on disk with the crashed cp id: the next recovery of the same journal then keeps rolling
+    // the collapse back, and treats R and the collapse children as not committed, as the first recovery did.
     auto link_uncommitted_collapse_children_to_persisted_root = [&]() {
         std::map< uint32_t, std::vector< IndexBufferPtr > > collapse_children;
         for (auto const& [_, buf] : bufs) {
@@ -657,27 +663,41 @@ void IndexWBCache::recover(sisl::byte_view sb) {
             }
             auto const table = index_service().get_index_table(buf->m_index_ordinal);
             if (!table || (table->persisted_root_node_id() == empty_bnodeid) ||
-                (buf->blkid() == BlkId{table->persisted_root_node_id()}) || was_node_committed(buf)) {
-                continue; // committed collapse children are root candidates
+                (buf->blkid() == BlkId{table->persisted_root_node_id()})) {
+                continue;
             }
+            load_buf(buf);
             collapse_children[buf->m_index_ordinal].push_back(buf);
         }
 
         auto const level = [](IndexBufferPtr const& buf) { return r_cast< persistent_hdr_t* >(buf->m_bytes)->level; };
         for (auto& [ordinal, children] : collapse_children) {
             BlkId const root_blkid{index_service().get_index_table(ordinal)->persisted_root_node_id()};
-            auto [it, inserted] = bufs.try_emplace(root_blkid, nullptr);
-            if (inserted) {
-                it->second = std::make_shared< IndexBuffer >(nullptr, root_blkid);
-                it->second->m_index_ordinal = ordinal;
-            }
-            auto const root_buf = it->second;
+            auto const existing = bufs.find(root_blkid);
+            auto root_buf = (existing != bufs.end()) ? existing->second
+                                                     : std::make_shared< IndexBuffer >(nullptr, root_blkid);
+            root_buf->m_index_ordinal = ordinal;
             load_buf(root_buf);
             if (root_buf->m_node_freed || (root_buf->m_up_buffer && !root_buf->m_up_buffer->is_meta_buf())) {
                 LOGWARNMOD(wbcache, "Not linking collapse children under unexpected persisted root buf {}",
                            root_buf->to_string());
                 continue;
             }
+
+            bool const rolled_back_before = BtreeNode::is_valid_node(sisl::blob{root_buf->m_bytes, m_node_size}) &&
+                (BtreeNode::get_modified_cp_id(root_buf->m_bytes) == icp_ctx->id());
+            std::erase_if(children, [&](auto const& c) { return !rolled_back_before && was_node_committed(c); });
+            if (children.empty()) { continue; } // committed collapse children are root candidates
+
+            bufs.try_emplace(root_blkid, root_buf);
+            if (!rolled_back_before) {
+                LOGINFOMOD(wbcache, "Stamp persisted root {} with crashed cp id to roll back the root collapse",
+                           root_buf->to_string());
+                r_cast< persistent_hdr_t* >(root_buf->m_bytes)->modified_cp_id = icp_ctx->id();
+                m_vdev->sync_write(r_cast< const char* >(root_buf->m_bytes), m_node_size, root_buf->m_blkid);
+            }
+            // Not committed by the stamp: R is repaired after its collapse children, which is idempotent.
+            root_buf->m_dirtied_cp_id = -1;
 
             std::ranges::stable_sort(children, {}, level);
             for (size_t i{0}; i < children.size(); ++i) {
@@ -695,6 +715,9 @@ void IndexWBCache::recover(sisl::byte_view sb) {
                 child->m_up_buffer->remove_down_buffer(child);
                 up_buf->add_down_buffer(child);
                 child->m_up_buffer = up_buf;
+                // The collapse child was not committed in the crashed cp, even if a previous recovery wrote it, so it is
+                // not promoted, and its freed and new down buffers are recovered the same way on every recovery.
+                child->m_dirtied_cp_id = -1;
             }
         }
     };
