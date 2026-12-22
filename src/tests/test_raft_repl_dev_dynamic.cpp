@@ -533,51 +533,9 @@ TEST_F(ReplDevDynamicTest, OneMemberRestart) {
     LOGINFO("OneMemberRestart test done replica={}", g_helper->replica_num());
 }
 
-// A replace_member asked with a voter down is refused with QUORUM_NOT_MET even while that voter's log looks current:
-// the group's log is far shorter than laggy_threshold, so only its missing responses tell it is down. Accepting the
-// move would make `out` a learner with one live voter of the two left, and nothing could commit after that.
-TEST_F(ReplDevDynamicTest, ReplaceMemberVoterSilentOnShortLog) {
-    LOGINFO("ReplaceMemberVoterSilentOnShortLog test started replica={}", g_helper->replica_num());
-    HS_SETTINGS_FACTORY().modifiable_settings([](auto& s) {
-        s.consensus.laggy_threshold = 2000; // the default: every peer passes the lag test on this short log
-        HS_SETTINGS_FACTORY().save();
-    });
-
-    auto db = dbs_.back();
-    auto num_replicas = SISL_OPTIONS["replicas"].as< uint32_t >();
-    auto num_members = SISL_OPTIONS["replicas"].as< uint32_t >() + SISL_OPTIONS["spare_replicas"].as< uint32_t >();
-    uint32_t member_out = num_replicas - 1;
-    uint32_t member_in = num_replicas;
-
-    g_helper->sync_for_test_start(num_members);
-    if (g_helper->replica_num() == 0) { this->write_on_leader(10, true /* wait_for_commit */); }
-    g_helper->sync_for_verify_start(num_members);
-
-    this->shutdown_replica(1);
-    // Past the response limit, so the leader has stopped hearing from replica 1.
-    std::this_thread::sleep_for(std::chrono::microseconds(RaftReplDev::peer_response_limit_us()) +
-                                std::chrono::seconds(2));
-
-    std::string task_id = "task_id_silent_voter";
-    if (g_helper->replica_num() == 0) {
-        replace_member(db, task_id, g_helper->replica_id(member_out), g_helper->replica_id(member_in), 0,
-                       ReplServiceError::QUORUM_NOT_MET);
-        // Nothing changed: `out` still a voter, no task recorded.
-        for (auto const& p : db->device()->get_replication_status()) {
-            if (p.id_ == g_helper->replica_id(member_out)) { ASSERT_TRUE(p.can_vote) << "out was made a learner"; }
-        }
-        auto repl_dev = std::dynamic_pointer_cast< RaftReplDev >(db->device());
-        ASSERT_TRUE(repl_dev && repl_dev->get_replace_member_task_id().empty()) << "a replace task was recorded";
-    }
-    // Replica 1 stays down until replica 0 has asked.
-    g_helper->sync_for_verify_start(num_members);
-
-    if (g_helper->replica_num() == 1) { this->start_replica(1); }
-    g_helper->sync_for_cleanup_start(num_members);
-    LOGINFO("ReplaceMemberVoterSilentOnShortLog test done replica={}", g_helper->replica_num());
-}
-
 #ifdef _PRERELEASE
+// Runs before the tests that never add the spare: a spare takes the oldest listener registered on it, and those tests
+// leave theirs unused.
 // A resend of a move that got past the demotion goes on whatever the quorum check would say now. The move is held open
 // with replica 3 a voter and replica 2 a learner (removing replica 2 fails), then replica 1 goes silent: the voters
 // left, replica 0 and replica 3, are still a live majority, and the resend of the same task must succeed.
@@ -647,6 +605,50 @@ TEST_F(ReplDevDynamicTest, ReplaceMemberResendAfterDemotion) {
     LOGINFO("ReplaceMemberResendAfterDemotion test done replica={}", g_helper->replica_num());
 }
 #endif
+
+// A replace_member asked with a voter down is refused with QUORUM_NOT_MET even while that voter's log looks current:
+// the group's log is far shorter than laggy_threshold, so only its missing responses tell it is down. Accepting the
+// move would make `out` a learner with one live voter of the two left, and nothing could commit after that.
+TEST_F(ReplDevDynamicTest, ReplaceMemberVoterSilentOnShortLog) {
+    LOGINFO("ReplaceMemberVoterSilentOnShortLog test started replica={}", g_helper->replica_num());
+    HS_SETTINGS_FACTORY().modifiable_settings([](auto& s) {
+        s.consensus.laggy_threshold = 2000; // the default: every peer passes the lag test on this short log
+        HS_SETTINGS_FACTORY().save();
+    });
+
+    auto db = dbs_.back();
+    auto num_replicas = SISL_OPTIONS["replicas"].as< uint32_t >();
+    auto num_members = SISL_OPTIONS["replicas"].as< uint32_t >() + SISL_OPTIONS["spare_replicas"].as< uint32_t >();
+    uint32_t member_out = num_replicas - 1;
+    uint32_t member_in = num_replicas;
+
+    g_helper->sync_for_test_start(num_members);
+    if (g_helper->replica_num() == 0) { this->write_on_leader(10, true /* wait_for_commit */); }
+    g_helper->sync_for_verify_start(num_members);
+
+    this->shutdown_replica(1);
+    // Past the response limit, so the leader has stopped hearing from replica 1.
+    std::this_thread::sleep_for(std::chrono::microseconds(RaftReplDev::peer_response_limit_us()) +
+                                std::chrono::seconds(2));
+
+    std::string task_id = "task_id_silent_voter";
+    if (g_helper->replica_num() == 0) {
+        replace_member(db, task_id, g_helper->replica_id(member_out), g_helper->replica_id(member_in), 0,
+                       ReplServiceError::QUORUM_NOT_MET);
+        // Nothing changed: `out` still a voter, no task recorded.
+        for (auto const& p : db->device()->get_replication_status()) {
+            if (p.id_ == g_helper->replica_id(member_out)) { ASSERT_TRUE(p.can_vote) << "out was made a learner"; }
+        }
+        auto repl_dev = std::dynamic_pointer_cast< RaftReplDev >(db->device());
+        ASSERT_TRUE(repl_dev && repl_dev->get_replace_member_task_id().empty()) << "a replace task was recorded";
+    }
+    // Replica 1 stays down until replica 0 has asked.
+    g_helper->sync_for_verify_start(num_members);
+
+    if (g_helper->replica_num() == 1) { this->start_replica(1); }
+    g_helper->sync_for_cleanup_start(num_members);
+    LOGINFO("ReplaceMemberVoterSilentOnShortLog test done replica={}", g_helper->replica_num());
+}
 
 TEST_F(ReplDevDynamicTest, ValidateRequest) {
     LOGINFO("ValidateRequest test started replica={}", g_helper->replica_num());
