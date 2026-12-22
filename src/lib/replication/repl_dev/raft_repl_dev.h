@@ -415,6 +415,7 @@ public:
     void trigger_snapshot_creation(repl_lsn_t compact_lsn, bool wait_for_commit) override;
 
     bool request_snapshot() override;
+    bool is_receiving_snapshot() override;
 
 #if 0
     /**

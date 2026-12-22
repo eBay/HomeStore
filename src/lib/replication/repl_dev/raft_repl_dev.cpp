@@ -2464,6 +2464,11 @@ bool RaftReplDev::request_snapshot() {
     return true;
 }
 
+bool RaftReplDev::is_receiving_snapshot() {
+    std::unique_lock lg{m_config_mtx};
+    return m_raft_state && m_raft_state->is_receiving_snapshot();
+}
+
 nuraft::ptr< nuraft::log_store > RaftReplDev::load_log_store() { return m_data_journal; }
 
 int32_t RaftReplDev::server_id() { return m_raft_server_id; }

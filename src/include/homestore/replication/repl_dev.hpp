@@ -721,6 +721,11 @@ public:
     // after it follow as appends do. False on the leader, or where unsupported.
     virtual bool request_snapshot() { return false; }
 
+    // Whether this member denies appends until a snapshot is installed: it asked for one (request_snapshot()), or one
+    // is being sent to it. Persisted, so it holds across a restart until nuraft installs a snapshot. False where
+    // unsupported.
+    virtual bool is_receiving_snapshot() { return false; }
+
     // add a data rpc service named request_name with request_handler
     virtual bool add_data_rpc_service(std::string const& request_name,
                                       data_service_request_handler_t const& request_handler) = 0;

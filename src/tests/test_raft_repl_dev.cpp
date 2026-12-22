@@ -1521,7 +1521,9 @@ TEST_F(RaftReplDevTest, Request_Snapshot) {
     if (g_helper->replica_num() == 1) {
         auto repl_dev = std::dynamic_pointer_cast< RaftReplDev >(dbs_[0]->device());
         applied = dbs_[0]->snapshots_applied();
+        EXPECT_FALSE(repl_dev->is_receiving_snapshot());
         ASSERT_TRUE(repl_dev->request_snapshot());
+        EXPECT_TRUE(repl_dev->is_receiving_snapshot());
         EXPECT_TRUE(repl_dev->request_snapshot()) << "asked already";
     }
 
@@ -1544,6 +1546,7 @@ TEST_F(RaftReplDevTest, Request_Snapshot) {
                                        repl_dev->raft_server()->is_receiving_snapshot()));
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
+        EXPECT_FALSE(repl_dev->is_receiving_snapshot());
         LOGINFO("Replica 1 installed the snapshot it asked for");
     }
     // Appends flow to it again.
