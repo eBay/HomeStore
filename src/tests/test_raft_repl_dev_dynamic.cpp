@@ -439,8 +439,8 @@ TEST_F(ReplDevDynamicTest, LeaderReplace) {
 }
 
 TEST_F(ReplDevDynamicTest, OneMemberRestart) {
-    // replica0(leader) is up and replica1 is restarted. Replace replica2 with replica3: refused while replica1 is
-    // down, done once it is back. replica0 should be able to baseline resync to replica3(new member).
+    // replica0(leader) is up and replica1 is shut down, then started again. Replace replica2 with replica3: refused
+    // while replica1 is down, done once it is back. replica0 should be able to baseline resync to replica3(new member).
     // Write some IO's, replace a member, validate all members data except which is out.
     LOGINFO("OneMemberRestart test started replica={}", g_helper->replica_num());
     auto db = dbs_.back();
@@ -454,35 +454,43 @@ TEST_F(ReplDevDynamicTest, OneMemberRestart) {
     uint32_t member_in = num_replicas;
 
     g_helper->sync_for_test_start(num_members);
-    // Replica 1 down for 30 s; the others wait 5 s for it to go.
-    this->restart_replica(1, 30 /* shutdown_delay_sec */);
+    // Replica 1 goes down; the others wait 5 s for it to go.
+    this->shutdown_replica(1);
     std::string task_id = "task_id";
+    replica_member_info out{g_helper->replica_id(member_out), ""};
+    replica_member_info in{g_helper->replica_id(member_in), ""};
     if (g_helper->replica_num() == 0) {
         // With existing raft repl dev group, write IO's, validate and call replace_member on leader.
         LOGINFO("Writing on leader num_io={} replica={}", num_io_entries, g_helper->replica_num());
         this->write_on_leader(num_io_entries, true /* wait_for_commit */);
-        // Past the response limit (replica 1 is down for 30 s), so the leader has stopped hearing from it.
+        // Past the response limit, so the leader has stopped hearing from replica 1.
         std::this_thread::sleep_for(std::chrono::microseconds(RaftReplDev::peer_response_limit_us()) +
                                     std::chrono::seconds(2));
-
-        // While replica 1 is down, the voters left once replica 2 is a learner have no live majority: the move is
-        // refused with QUORUM_NOT_MET, and resent until replica 1 is back.
+        // While replica 1 is down, the voters left once replica 2 is a learner have no live majority: refused.
         this->run_on_leader(db, [&]() {
-            replica_member_info out{g_helper->replica_id(member_out), ""};
-            replica_member_info in{g_helper->replica_id(member_in), ""};
+            auto result = sisl::async::sync_get(
+                hs()->repl_service().replace_member(db->device()->group_id(), task_id, out, in, 0));
+            ASSERT_FALSE(result.has_value()) << "the move was accepted while replica 1 was down";
+            ASSERT_EQ(result.error(), ReplServiceError::QUORUM_NOT_MET) << result.error().message();
+        });
+    }
+    // Replica 1 stays down until the leader has been refused.
+    g_helper->sync_for_verify_start(num_members);
+    if (g_helper->replica_num() == 1) { this->start_replica(1); }
+
+    if (g_helper->replica_num() == 0) {
+        // Resent until replica 1 counts live again.
+        this->run_on_leader(db, [&]() {
             auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
-            uint32_t refused = 0;
             for (;;) {
                 auto result = sisl::async::sync_get(
                     hs()->repl_service().replace_member(db->device()->group_id(), task_id, out, in, 0));
                 if (result) break;
                 ASSERT_EQ(result.error(), ReplServiceError::QUORUM_NOT_MET) << result.error().message();
                 ASSERT_LT(std::chrono::steady_clock::now(), deadline) << "replica 1 never counted live again";
-                ++refused;
-                LOGINFO("replace_member refused while replica 1 is down, resending");
+                LOGINFO("replace_member refused until replica 1 is back, resending");
                 std::this_thread::sleep_for(std::chrono::seconds(1));
             }
-            ASSERT_GT(refused, 0u) << "the move was accepted while replica 1 was down";
         });
         std::this_thread::sleep_for(std::chrono::seconds(3));
     } else if (g_helper->replica_num() == member_in) {
@@ -568,6 +576,77 @@ TEST_F(ReplDevDynamicTest, ReplaceMemberVoterSilentOnShortLog) {
     g_helper->sync_for_cleanup_start(num_members);
     LOGINFO("ReplaceMemberVoterSilentOnShortLog test done replica={}", g_helper->replica_num());
 }
+
+#ifdef _PRERELEASE
+// A resend of a move that got past the demotion goes on whatever the quorum check would say now. The move is held open
+// with replica 3 a voter and replica 2 a learner (removing replica 2 fails), then replica 1 goes silent: the voters
+// left, replica 0 and replica 3, are still a live majority, and the resend of the same task must succeed.
+TEST_F(ReplDevDynamicTest, ReplaceMemberResendAfterDemotion) {
+    LOGINFO("ReplaceMemberResendAfterDemotion test started replica={}", g_helper->replica_num());
+    HS_SETTINGS_FACTORY().modifiable_settings([](auto& s) {
+        s.consensus.laggy_threshold = 2000;
+        HS_SETTINGS_FACTORY().save();
+    });
+
+    auto db = dbs_.back();
+    auto num_replicas = SISL_OPTIONS["replicas"].as< uint32_t >();
+    auto num_members = SISL_OPTIONS["replicas"].as< uint32_t >() + SISL_OPTIONS["spare_replicas"].as< uint32_t >();
+    uint64_t num_io_entries = SISL_OPTIONS["num_io"].as< uint64_t >();
+    uint32_t member_out = num_replicas - 1;
+    uint32_t member_in = num_replicas;
+    auto const in_id = g_helper->replica_id(member_in);
+    auto const out_id = g_helper->replica_id(member_out);
+
+    g_helper->sync_for_test_start(num_members);
+    std::string task_id = "task_id_resend";
+    if (g_helper->replica_num() == 0) {
+        // Keep the move from completing: removing `out` fails until the flip is removed.
+        g_helper->set_basic_flip("replace_member_remove_member_failure", std::numeric_limits< int >::max());
+        this->write_on_leader(num_io_entries, true /* wait_for_commit */);
+        replace_member(db, task_id, out_id, in_id);
+        // Wait for replica 3 to be a voter.
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+        for (bool in_votes = false; !in_votes;) {
+            for (auto const& p : db->device()->get_replication_status()) {
+                if (p.id_ == in_id && p.can_vote) { in_votes = true; }
+            }
+            ASSERT_LT(std::chrono::steady_clock::now(), deadline) << "replica 3 never became a voter";
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+    } else if (g_helper->replica_num() == member_in) {
+        wait_for_commits(num_io_entries);
+    }
+    g_helper->sync_for_verify_start(num_members);
+
+    this->shutdown_replica(1);
+    if (g_helper->replica_num() == 0) {
+        // Past the response limit, so the leader has stopped hearing from replica 1.
+        std::this_thread::sleep_for(std::chrono::microseconds(RaftReplDev::peer_response_limit_us()) +
+                                    std::chrono::seconds(2));
+        for (auto const& p : db->device()->get_replication_status()) {
+            if (p.id_ == out_id) { ASSERT_FALSE(p.can_vote) << "replica 2 is not a learner"; }
+        }
+        replace_member(db, task_id, out_id, in_id);
+        g_helper->remove_flip("replace_member_remove_member_failure");
+    }
+    // Replica 1 stays down until replica 0 has resent.
+    g_helper->sync_for_verify_start(num_members);
+    if (g_helper->replica_num() == 1) { this->start_replica(1); }
+
+    if (g_helper->replica_num() == member_out) {
+        // The move completes now: the out member will have the repl dev destroyed.
+        auto repl_dev = std::dynamic_pointer_cast< RaftReplDev >(db->device());
+        while (repl_dev && !repl_dev->is_destroyed()) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            auto& raft_repl_svc = dynamic_cast< RaftReplService& >(hs()->repl_service());
+            raft_repl_svc.gc_repl_devs();
+            LOGINFO("Waiting for repl dev to get destroyed on out member replica={}", g_helper->replica_num());
+        }
+    }
+    g_helper->sync_for_cleanup_start(num_members);
+    LOGINFO("ReplaceMemberResendAfterDemotion test done replica={}", g_helper->replica_num());
+}
+#endif
 
 TEST_F(ReplDevDynamicTest, ValidateRequest) {
     LOGINFO("ValidateRequest test started replica={}", g_helper->replica_num());
