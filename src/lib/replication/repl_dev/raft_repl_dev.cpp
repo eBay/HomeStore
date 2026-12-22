@@ -258,8 +258,24 @@ async_status RaftReplDev::start_replace_member(std::string& task_id, const repli
         return make_async_error<>(ReplServiceError::SERVER_NOT_FOUND);
     }
 
-    // quorum safety check. TODO currently only consider lsn, need to check last response time.
+    // quorum safety check. A peer counts when it votes, is caught up (get_active_peers(): within laggy_threshold of
+    // the leader's log) and has answered the leader lately. The lag test alone counts a dead member as active while the
+    // log is short: under laggy_threshold entries, its bound is 0. Step 2 would then make `out` a learner with the
+    // voters left short of a live majority, and neither the add (Step 4) nor flipping `out` back could commit.
     auto active_peers = get_active_peers();
+    auto const resp_limit_us = peer_response_limit_us();
+    for (auto const& p : get_replication_status()) {
+        if (p.id_ == m_my_repl_id || !active_peers.contains(p.id_)) { continue; }
+        if (!p.can_vote) {
+            active_peers.erase(p.id_);
+        } else if (p.last_succ_resp_us_ > resp_limit_us) {
+            RD_LOGW(trace_id,
+                    "Step1. Replace member, peer {} not counted for the quorum: no response for {} ms (limit {} ms), "
+                    "task_id={}",
+                    boost::uuids::to_string(p.id_), p.last_succ_resp_us_ / 1000, resp_limit_us / 1000, task_id);
+            active_peers.erase(p.id_);
+        }
+    }
     // active_peers doesn't include leader itself.
     auto active_num = active_peers.size() + 1;
     for (const auto& p : active_peers) {
@@ -273,8 +289,14 @@ async_status RaftReplDev::start_replace_member(std::string& task_id, const repli
     // commit_quorum=0 means actual commit quorum is the majority. In this case, active normal member count should be
     // >= majority. To be more specific, if we have S1(leader), S2, S3(out), S4(in), we don't allow
     // replace_member(S3, S4) if S2 is down or laggy. Needs to recover S2 first or retry with commit_quorum=1.
+    // The check guards Step 2, the demotion. `out` a learner already: an earlier call of this move got past it, and
+    // a resend goes on with the idempotent steps whatever the quorum now.
+    auto const out_demoted = out_srv_cfg->is_learner();
     auto quorum = get_quorum_for_commit();
-    if (active_num < quorum && commit_quorum == 0) {
+    if (out_demoted) {
+        RD_LOGI(trace_id, "Step1. Replace member, out member is a learner already, quorum check skipped, task_id={}",
+                task_id);
+    } else if (active_num < quorum && commit_quorum == 0) {
         RD_LOGE(trace_id,
                 "Step1. Replace member, quorum safety check failed, active_peers={}, "
                 "active_peers_exclude_out/in_member={}, required_quorum={}, commit_quorum={}, task_id={}",
@@ -2209,6 +2231,15 @@ void RaftReplDev::reconcile_leader() {
 
 void RaftReplDev::yield_leadership(bool immediate_yield, replica_id_t candidate) {
     raft_server()->yield_leadership(immediate_yield, nuraft_mesg::to_server_id(candidate));
+}
+
+// How long a peer may go without answering the leader and still count as live: nuraft's own bound for a peer not
+// responding, leadership_expiry_ms, or 20 heartbeats when that is 0 (nuraft's default) or -1 (never expires).
+uint64_t RaftReplDev::peer_response_limit_us() {
+    auto const expiry_ms = HS_DYNAMIC_CONFIG(consensus.leadership_expiry_ms);
+    uint64_t const limit_ms =
+        expiry_ms > 0 ? static_cast< uint64_t >(expiry_ms) : 20ull * HS_DYNAMIC_CONFIG(consensus.heartbeat_period_ms);
+    return limit_ms * 1000;
 }
 
 std::set< replica_id_t > RaftReplDev::get_active_peers() const {

@@ -299,6 +299,7 @@ public:
     std::vector< peer_info > get_replication_status() const override;
     std::vector< replica_id_t > get_replication_quorum() override;
     std::set< replica_id_t > get_active_peers() const;
+    static uint64_t peer_response_limit_us();
     group_id_t group_id() const override { return m_group_id; }
     void reconcile_leader() override;
     void yield_leadership(bool immediate_yield, replica_id_t candidate) override;
