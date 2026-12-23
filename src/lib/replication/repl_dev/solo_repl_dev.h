@@ -106,6 +106,7 @@ public:
 
     repl_lsn_t get_last_commit_lsn() const override { return 0; }
     repl_lsn_t get_last_append_lsn() override { return 0; };
+    repl_lsn_t get_log_start_lsn() const override { return 0; }
 
     uint32_t get_blk_size() const override;
     uint32_t get_custom_commit_quorum() const override { return 0; }

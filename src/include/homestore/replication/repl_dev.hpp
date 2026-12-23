@@ -641,6 +641,11 @@ public:
     /// @return last_append_repl_lsn
     virtual repl_lsn_t get_last_append_lsn() = 0;
 
+    /// @brief Gets the repl lsn of the first log left in this replica's log store. The logs below it are compacted
+    /// away, so as leader this replica can bring a member below it up to date only with a snapshot. It only rises.
+    /// @return log_start_repl_lsn
+    virtual repl_lsn_t get_log_start_lsn() const = 0;
+
     /// @brief if this replica is ready for accepting client IO.
     /// @return true if ready, false otherwise
     virtual bool is_ready_for_traffic() const = 0;

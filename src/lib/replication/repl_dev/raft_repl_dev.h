@@ -317,6 +317,7 @@ public:
     repl_lsn_t get_last_commit_lsn() const override { return m_commit_upto_lsn.load(); }
     void set_last_commit_lsn(repl_lsn_t lsn) { m_commit_upto_lsn.store(lsn); }
     repl_lsn_t get_last_append_lsn() override { return raft_server()->get_last_log_idx(); }
+    repl_lsn_t get_log_start_lsn() const override { return static_cast< repl_lsn_t >(m_data_journal->start_index()); }
     repl_lsn_t get_truncation_upper_limit() const { return m_truncation_upper_limit.load(); }
     bool is_destroy_pending() const;
     bool is_destroyed() const;

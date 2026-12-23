@@ -1475,6 +1475,8 @@ TEST_F(RaftReplDevTest, Schedule_Snapshot_Creation) {
         LOGINFO("group={} current_truncation_upper_limit={}", dbs_.back()->device()->group_id(),
                 current_truncation_upper_limit);
         ASSERT_EQ(current_truncation_upper_limit, 0);
+        auto log_start = repl_dev->get_log_start_lsn();
+        ASSERT_GE(log_start, 1);
         LOGINFO("Trigger scheduled snapshot creation on follower1");
         repl_dev->trigger_snapshot_creation(10, false /* wait_for_commit */);
         std::this_thread::sleep_for(std::chrono::seconds{1});
@@ -1482,6 +1484,10 @@ TEST_F(RaftReplDevTest, Schedule_Snapshot_Creation) {
         LOGINFO("After scheduled snapshot creation, group={} current_truncation_upper_limit={}", group_id,
                 current_truncation_upper_limit);
         ASSERT_EQ(current_truncation_upper_limit, 10);
+        // The log is compacted at most through the boundary.
+        ASSERT_GE(repl_dev->get_log_start_lsn(), log_start);
+        ASSERT_LE(repl_dev->get_log_start_lsn(), std::max(log_start, repl_lsn_t{11}));
+        log_start = repl_dev->get_log_start_lsn();
         LOGINFO("Re-schedule snapshot creation on follower1 with lower compact lsn");
         repl_dev->trigger_snapshot_creation(5, false /* wait_for_commit */);
         std::this_thread::sleep_for(std::chrono::seconds{1});
@@ -1489,6 +1495,8 @@ TEST_F(RaftReplDevTest, Schedule_Snapshot_Creation) {
         LOGINFO("After re-scheduled snapshot creation, group={} current_truncation_upper_limit={}", group_id,
                 current_truncation_upper_limit);
         ASSERT_EQ(current_truncation_upper_limit, 10);
+        // A lower compact lsn brings no compacted log back.
+        ASSERT_EQ(repl_dev->get_log_start_lsn(), log_start);
         LOGINFO("Re-schedule snapshot creation on follower1 with higher compact lsn");
         auto current_commit_idx = repl_dev->get_last_commit_lsn();
         repl_dev->trigger_snapshot_creation(10000, false /* wait_for_commit */);
@@ -1498,6 +1506,8 @@ TEST_F(RaftReplDevTest, Schedule_Snapshot_Creation) {
             "After re-scheduled snapshot creation, group={} current_truncation_upper_limit={}, current_commit_idx={}",
             group_id, current_truncation_upper_limit, current_commit_idx);
         ASSERT_EQ(current_truncation_upper_limit, current_commit_idx);
+        ASSERT_GE(repl_dev->get_log_start_lsn(), log_start);
+        ASSERT_LE(repl_dev->get_log_start_lsn(), current_commit_idx + 1);
     }
     this->validate_data();
     LOGINFO("Validate all data written so far by reading them");
