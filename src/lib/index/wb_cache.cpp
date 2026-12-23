@@ -531,24 +531,30 @@ std::string IndexWBCache::to_string_dag_bufs(DagMap& dags, cp_id_t cp_id) {
     return str;
 }
 
-void IndexWBCache::prune_up_buffers(IndexBufferPtr const& buf, std::vector< IndexBufferPtr >& pruned_bufs_to_repair) {
-    auto up_buf = buf->m_up_buffer;
-    auto grand_up_buf = up_buf->m_up_buffer;
-    if (!up_buf || !up_buf->m_wait_for_down_buffers.testz()) { return; }
+// Called before repairing a buffer that was not committed in the crashed cp. The meta buffer is only written after all
+// its down buffers, so the root change it records was not persisted, and repairing the buffer must not publish it
+// (repair_node calls on_root_changed for a buffer under the meta buffer). Uncommitted root collapse children are
+// already linked under the persisted root by recover(); this covers what is left under the meta buffer, e.g. the
+// persisted root itself when the root split that would replace it is rolled back.
+static void detach_from_meta_buf(IndexBufferPtr const& buf) {
+    if (!buf->m_up_buffer || !buf->m_up_buffer->is_meta_buf()) { return; }
+    LOGTRACEMOD(wbcache, "detach uncommitted buf {} from meta buf {}", buf->to_string(), buf->m_up_buffer->to_string());
+    buf->m_up_buffer->remove_down_buffer(buf);
+    buf->m_up_buffer = nullptr;
+}
 
-    // if up buffer has up buffer, then we need to decrement its wait_for_down_buffers
+// Called after buf (which is discarded by recovery) is removed from its up buffer. If that was the last dependency of
+// the up buffer, queue the up buffer for repair. The up buffer keeps its own up link (and its ancestor keeps counting
+// it) until the up buffer is actually repaired, because the repair can change its links (e.g. split it) and the
+// ancestors have to be repaired after that, in dependency order. See the pruned pass in recover().
+void IndexWBCache::prune_up_buffers(IndexBufferPtr const& buf, std::vector< IndexBufferPtr >& pruned_bufs_to_repair) {
+    auto const up_buf = buf->m_up_buffer;
+    if (!up_buf || up_buf->is_meta_buf() || !up_buf->m_wait_for_down_buffers.testz()) { return; }
+
     LOGINFOMOD(wbcache, "\n\npruning up_buffer due to zero dependency of child\n up buffer {}\n buffer {}",
                up_buf->to_string(), buf->to_string());
-    update_up_buffer_counters(up_buf);
-
+    detach_from_meta_buf(up_buf);
     pruned_bufs_to_repair.push_back(up_buf);
-    if (grand_up_buf && !grand_up_buf->is_meta_buf() && grand_up_buf->m_wait_for_down_buffers.testz()) {
-        LOGTRACEMOD(
-            wbcache,
-            "\nadding grand_buffer to repair list due to zero dependency of child\n grand buffer {}\n buffer {}",
-            grand_up_buf->to_string(), buf->to_string());
-        pruned_bufs_to_repair.push_back(grand_up_buf);
-    }
 }
 
 void IndexWBCache::recover(sisl::byte_view sb) {
@@ -634,6 +640,95 @@ void IndexWBCache::recover(sisl::byte_view sb) {
         prune_up_buffers(buf, pruned_bufs_to_repair);
         buf->m_up_buffer = nullptr;
     };
+
+    // Uncommitted root collapse: the persisted root R was emptied and collapsed into its edge child C0, which the
+    // journal links under the meta buffer (R's free is not journaled), but C0, and so the meta buffer, were not
+    // written. Freed bufs are not flushed and the vdev free of R is deferred to the cp flush, so on disk R is still the
+    // root with C0 as its child. Repairing C0 can split it, and then R has to be repaired after C0 to link the split
+    // off sibling. So link C0 under a buffer for R, as recovery handles any other uncommitted parent/child pair: R is
+    // repaired (it was not written in the crashed cp) once C0 is, and C0's repair doesn't publish the root change. If
+    // several roots collapsed in the crashed cp, each collapse child is linked under the next higher one.
+    //
+    // Recovery rewrites C0 (and its subtree) with the crashed cp id, so if the process crashes again before the
+    // recovery cp, C0 looks committed on the next recovery of the same journal. A committed collapse frees R, and freed
+    // bufs are never flushed, so R can only carry the crashed cp id if recovery wrote it. Hence, before anything is
+    // repaired, R is stamped on disk with the crashed cp id: the next recovery of the same journal then keeps rolling
+    // the collapse back, and treats R and the collapse children as not committed, as the first recovery did. This
+    // only applies while the persisted root is not the crashed cp's final root: once the meta buffer is written, every
+    // root change of the crashed cp is committed, and the persisted root may itself be a node written in the crashed cp.
+    // This assumes the root in the superblock is only persisted by the meta buffer of the cp that changed it.
+    auto link_uncommitted_collapse_children_to_persisted_root = [&]() {
+        std::map< uint32_t, std::vector< IndexBufferPtr > > collapse_children;
+        for (auto const& [_, buf] : bufs) {
+            if (buf->is_meta_buf() || buf->m_node_freed || !buf->m_up_buffer || !buf->m_up_buffer->is_meta_buf() ||
+                (buf->m_created_cp_id == icp_ctx->id())) {
+                continue; // a root split's new root is created in the crashed cp
+            }
+            auto const table = index_service().get_index_table(buf->m_index_ordinal);
+            if (!table || (table->persisted_root_node_id() == empty_bnodeid) ||
+                (buf->blkid() == BlkId{table->persisted_root_node_id()})) {
+                continue;
+            }
+            load_buf(buf);
+            collapse_children[buf->m_index_ordinal].push_back(buf);
+        }
+
+        auto const level = [](IndexBufferPtr const& buf) { return r_cast< persistent_hdr_t* >(buf->m_bytes)->level; };
+        for (auto& [ordinal, children] : collapse_children) {
+            BlkId const root_blkid{index_service().get_index_table(ordinal)->persisted_root_node_id()};
+            if (root_blkid == icp_ctx->recovered_root_id(ordinal)) { continue; } // the meta buffer was written
+            auto const existing = bufs.find(root_blkid);
+            auto root_buf = (existing != bufs.end()) ? existing->second
+                                                     : std::make_shared< IndexBuffer >(nullptr, root_blkid);
+            root_buf->m_index_ordinal = ordinal;
+            load_buf(root_buf);
+            if (root_buf->m_node_freed || (root_buf->m_up_buffer && !root_buf->m_up_buffer->is_meta_buf())) {
+                LOGWARNMOD(wbcache, "Not linking collapse children under unexpected persisted root buf {}",
+                           root_buf->to_string());
+                continue;
+            }
+
+            bool const rolled_back_before = BtreeNode::is_valid_node(sisl::blob{root_buf->m_bytes, m_node_size}) &&
+                (BtreeNode::get_modified_cp_id(root_buf->m_bytes) == icp_ctx->id());
+            std::erase_if(children, [&](auto const& c) { return !rolled_back_before && was_node_committed(c); });
+            if (children.empty()) { continue; } // committed collapse children are root candidates
+
+            bufs.try_emplace(root_blkid, root_buf);
+            if (!rolled_back_before) {
+                LOGINFOMOD(wbcache, "Stamp persisted root {} with crashed cp id to roll back the root collapse",
+                           root_buf->to_string());
+                r_cast< persistent_hdr_t* >(root_buf->m_bytes)->modified_cp_id = icp_ctx->id();
+                auto const err =
+                    m_vdev->sync_write(r_cast< const char* >(root_buf->m_bytes), m_node_size, root_buf->m_blkid);
+                HS_REL_ASSERT(!err, "Failed to stamp persisted root {} to roll back the root collapse, error={}",
+                              root_buf->to_string(), err.message());
+            }
+            // Not committed by the stamp: R is repaired after its collapse children, which is idempotent.
+            root_buf->m_dirtied_cp_id = -1;
+
+            std::ranges::stable_sort(children, {}, level);
+            for (size_t i{0}; i < children.size(); ++i) {
+                auto const& child = children[i];
+                auto const higher = std::ranges::find_if(children.begin() + i + 1, children.end(),
+                                                         [&](auto const& b) { return level(b) > level(child); });
+                auto const& up_buf = (higher == children.end()) ? root_buf : *higher;
+                if (level(up_buf) <= level(child)) {
+                    LOGWARNMOD(wbcache, "Not linking collapse child {} under lower level buf {}", child->to_string(),
+                               up_buf->to_string());
+                    continue;
+                }
+                LOGINFOMOD(wbcache, "Link uncommitted root collapse child {} under {}", child->to_string(),
+                           up_buf->to_string());
+                child->m_up_buffer->remove_down_buffer(child);
+                up_buf->add_down_buffer(child);
+                child->m_up_buffer = up_buf;
+                // The collapse child was not committed in the crashed cp, even if a previous recovery wrote it, so it is
+                // not promoted, and its freed and new down buffers are recovered the same way on every recovery.
+                child->m_dirtied_cp_id = -1;
+            }
+        }
+    };
+    link_uncommitted_collapse_children_to_persisted_root();
 
     LOGTRACEMOD(wbcache, "\n\n\nRecovery processing begins\n\n\n");
     for (auto const& [_, buf] : bufs) {
@@ -827,9 +922,17 @@ void IndexWBCache::recover(sisl::byte_view sb) {
     // adjusted. This can happen when a child is merged and its right sibling is flushed before the parent is flushed.
     // And during recovery, we prune the node and keep the deleted child and keep the parent as is.
     // We need to call repair_links directly on them as the recovery_buf() path will not trigger it.
+    // Only after a pruned buf is repaired, release it from its up buffer through recover_buf(), so that every ancestor
+    // whose last dependency it was is repaired after it (repairing a buf can split it and thus change the links its
+    // ancestors have to be repaired against).
     for (auto const& buf : pruned_bufs_to_repair) {
         LOGTRACEMOD(wbcache, "pruned buf {} is repaired", buf->to_string());
         index_service().repair_index_node(buf->m_index_ordinal, buf);
+        if (buf->m_up_buffer) {
+            LOGTRACEMOD(wbcache, "recover up buffer {} of repaired pruned buf {}", buf->m_up_buffer->to_string(),
+                        buf->to_string());
+            recover_buf(buf->m_up_buffer);
+        }
     }
 
     for (auto const& buf : deleted_bufs) {
@@ -855,12 +958,8 @@ void IndexWBCache::recover(sisl::byte_view sb) {
                 LOGTRACEMOD(wbcache, "Sanity check for index ordinal {} passed", index_ordinal);
             } else {
                 LOGERRORMOD(wbcache, "Sanity check for index ordinal {} failed", index_ordinal);
-#ifdef _PRELEASE
-                HS_DBG_ASSERT(true, "sanity failed: {}", ret);
-#else
                 // TODO: make this index table offline and let others work
                 HS_REL_ASSERT(0, "sanity failed: {}", ret);
-#endif
             }
         }
     }
@@ -871,26 +970,6 @@ void IndexWBCache::recover(sisl::byte_view sb) {
 void IndexWBCache::parent_recover(IndexBufferPtr const& buf) {
     index_service().parent_recover(buf->m_index_ordinal, buf);
 }
-// if buf->m_wait_for_down_buffers.testz() is true (which means that it has  no dependency on any other buffer) then we
-// can decrement the wait_for_down_buffers of its up buffer. If the up buffer has up buffer, then we need to decrement
-// its wait_for_down_buffers. If the up buffer of up buffer has wait_for_down_buffers as 0, then we need to decrement
-// its wait_for_down_buffers. This process continues until we reach the root buffer. If the root buffer has
-// wait_for_down_buffers as 0, then we need to decrement its wait_for_down_buffers.
-void IndexWBCache::update_up_buffer_counters(IndexBufferPtr const& buf) {
-    if (buf == nullptr || !buf->m_wait_for_down_buffers.testz() || buf->m_up_buffer == nullptr) {
-        LOGINFOMOD(wbcache, "Finish decrementing wait_for_down_buffers\n");
-        return;
-    }
-    auto grand_buf = buf->m_up_buffer;
-    LOGINFOMOD(wbcache,
-               "Decrementing wait_for_down_buffers due to zero dependency of child for grand_buffer {} up_buffer {}, "
-               "Keep going up",
-               grand_buf->to_string(), buf->to_string());
-    grand_buf->remove_down_buffer(buf);
-    buf->m_up_buffer = nullptr;
-    update_up_buffer_counters(grand_buf);
-}
-
 void IndexWBCache::recover_buf(IndexBufferPtr const& buf) {
     if (!buf->m_wait_for_down_buffers.decrement_testz()) {
         // TODO: remove the buf_>m_up_buffer from down_buffers list of buf->m_up_buffer
@@ -902,6 +981,7 @@ void IndexWBCache::recover_buf(IndexBufferPtr const& buf) {
     // needed
     if (!was_node_committed(buf)) {
         LOGDEBUGMOD(wbcache, "Index Recovery detected uncommitted up node [{}], repairing it", buf->to_string());
+        detach_from_meta_buf(buf);
         index_service().repair_index_node(buf->m_index_ordinal, buf);
     } else {
         LOGTRACEMOD(wbcache, "Index Recovery detected up node [{}] as committed no need to repair that",
@@ -1069,6 +1149,14 @@ void IndexWBCache::do_flush_one_buf(IndexCPContext* cp_ctx, IndexBufferPtr const
         } else {
             LOGTRACEMOD(wbcache, "Skipping flushing meta buf {} as it is not valid", buf->to_string());
         }
+#ifdef _PRERELEASE
+        if (iomgr_flip::instance()->test_flip("crash_flush_after_meta")) {
+            LOGINFO("Simulating crash after writing meta buf {}", buf->to_string());
+            hs()->crash_simulator().crash();
+            cp_ctx->complete(true);
+            return;
+        }
+#endif
         process_write_completion(cp_ctx, buf);
     } else if (buf->m_node_freed) {
         LOGTRACEMOD(wbcache, "cp {} Not flushing buf {} as it was freed, its here for merely dependency", cp_ctx->id(),
