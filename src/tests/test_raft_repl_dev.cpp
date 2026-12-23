@@ -259,7 +259,7 @@ TEST_F(RaftReplDevTest, ReplicationStatusReportsAppliedIndex) {
         EXPECT_TRUE(wait_for_follower([&](peer_info const& peer) { return peer.last_applied_idx_ >= write_idx; }))
             << "Follower should report catch-up without another write";
     }
-    g_helper->sync_for_cleanup_start();
+    g_helper->sync_for_cleanup_and_check_followers();
 }
 
 #ifdef _PRERELEASE
