@@ -259,6 +259,15 @@ TEST_F(RaftReplDevTest, ReplicationStatusReportsAppliedIndex) {
         EXPECT_TRUE(wait_for_follower([&](peer_info const& peer) { return peer.last_applied_idx_ >= write_idx; }))
             << "Follower should report catch-up without another write";
     }
+    if (replica_num != 0) {
+        // NuRaft advances its applied index after the listener returns. Collect assertions only after that point.
+        EXPECT_TRUE(repl_dev->wait_and_check(
+            [&] {
+                auto const local_write_idx = db->db_last_committed_lsn();
+                return local_write_idx != 0 && repl_dev->raft_server()->get_committed_log_idx() >= local_write_idx;
+            },
+            timeout_ms)) << "Follower did not finish applying the write";
+    }
     g_helper->sync_for_cleanup_and_check_followers();
 }
 
