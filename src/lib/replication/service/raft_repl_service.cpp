@@ -133,6 +133,8 @@ void RaftReplService::start() {
     r_params.use_new_joiner_type_ = false;
     r_params.use_bg_thread_for_snapshot_io_ = HS_DYNAMIC_CONFIG(consensus.use_bg_thread_for_snapshot_io);
     r_params.return_method_ = nuraft::raft_params::async_handler;
+    // Collect follower apply progress without making writes wait for followers to apply.
+    r_params.report_peers_sm_commit_idx_ = true;
     m_msg_mgr->register_mgr_type(params.default_group_type_, r_params);
 
     // Step 3: Load all the repl devs from the cached superblks. This step creates the ReplDev instances and adds to

@@ -12,6 +12,8 @@
  * specific language governing permissions and limitations under the License.
  *
  *********************************************************************************/
+#include <algorithm>
+
 #include "test_common/raft_repl_test_base.hpp"
 
 class RaftAppendBatchTest : public testing::Test {
@@ -180,6 +182,35 @@ TEST_F(RaftReplDevTest, Write_Restart_Write) {
 
     LOGINFO("Validate all data written (including pre-restart data) by reading them");
     this->validate_data();
+    g_helper->sync_for_cleanup_start();
+}
+
+TEST_F(RaftReplDevTest, ReplicationStatusReportsAppliedIndex) {
+    g_helper->sync_for_test_start();
+    write_on_leader(1);
+    g_helper->sync_for_verify_start();
+
+    auto const repl_dev = dbs_[0]->repl_dev();
+    auto const committed_idx = dbs_[0]->last_committed_lsn;
+    EXPECT_GT(committed_idx, 0u);
+    auto const expected_peers = repl_dev->is_leader() ? SISL_OPTIONS["replicas"].as< uint32_t >() : 1u;
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    auto peers = repl_dev->get_replication_status();
+    auto const has_applied_write = [committed_idx](peer_info const& peer) {
+        return peer.last_applied_idx_ >= committed_idx;
+    };
+    while ((peers.size() != expected_peers || !std::all_of(peers.begin(), peers.end(), has_applied_write)) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{100});
+        peers = repl_dev->get_replication_status();
+    }
+
+    EXPECT_EQ(peers.size(), expected_peers);
+    for (auto const& peer : peers) {
+        EXPECT_TRUE(has_applied_write(peer)) << "peer=" << boost::uuids::to_string(peer.id_)
+                                            << " applied=" << peer.last_applied_idx_ << " expected at least "
+                                            << committed_idx;
+    }
     g_helper->sync_for_cleanup_start();
 }
 

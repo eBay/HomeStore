@@ -2034,7 +2034,8 @@ std::vector< peer_info > RaftReplDev::get_replication_status() const {
                                   .replication_idx_ = pinfo.last_log_idx_,
                                   .last_succ_resp_us_ = pinfo.last_succ_resp_us_,
                                   .priority_ = pinfo.priority_,
-                                  .can_vote = !pinfo.is_learner_});
+                                  .can_vote = !pinfo.is_learner_,
+                                  .last_applied_idx_ = pinfo.last_sm_committed_idx_});
     }
     return pi;
 }
