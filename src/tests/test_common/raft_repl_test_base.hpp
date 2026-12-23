@@ -456,6 +456,11 @@ public:
         return commit_count_;
     }
 
+    uint64_t db_last_committed_lsn() {
+        std::shared_lock lk(db_mtx_);
+        return last_committed_lsn;
+    }
+
     uint64_t db_size() const {
         std::shared_lock lk(db_mtx_);
         return inmem_db_.size();

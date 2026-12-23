@@ -13,6 +13,7 @@
  *
  *********************************************************************************/
 #include <algorithm>
+#include <utility>
 
 #include "test_common/raft_repl_test_base.hpp"
 
@@ -186,30 +187,77 @@ TEST_F(RaftReplDevTest, Write_Restart_Write) {
 }
 
 TEST_F(RaftReplDevTest, ReplicationStatusReportsAppliedIndex) {
+    if (SISL_OPTIONS["replicas"].as< uint32_t >() < 2) { GTEST_SKIP() << "Requires a follower"; }
     g_helper->sync_for_test_start();
-    write_on_leader(1);
+
+    constexpr uint16_t follower{1};
+    constexpr uint32_t timeout_ms{10000};
+    auto const db = pick_one_db();
+    auto const repl_dev = std::static_pointer_cast< RaftReplDev >(db->repl_dev());
+    auto const replica_num = g_helper->replica_num();
+    auto const follower_id = g_helper->replica_id(follower);
+    auto const wait_for_follower = [&](auto const& predicate) {
+        return repl_dev->wait_and_check(
+            [&] {
+                auto const peers = repl_dev->get_replication_status();
+                return std::any_of(peers.begin(), peers.end(),
+                                   [&](auto const& peer) { return peer.id_ == follower_id && predicate(peer); });
+            },
+            timeout_ms);
+    };
+
+    uint64_t paused_idx{0};
+    if (replica_num == follower) {
+        EXPECT_FALSE(repl_dev->is_leader());
+        EXPECT_TRUE(repl_dev->wait_and_check([&] { return repl_dev->raft_server()->get_committed_log_idx() > 0; },
+                                            timeout_ms));
+        repl_dev->pause_state_machine(timeout_ms);
+        EXPECT_TRUE(repl_dev->is_state_machine_paused());
+        paused_idx = repl_dev->raft_server()->get_committed_log_idx();
+    }
     g_helper->sync_for_verify_start();
 
-    auto const repl_dev = dbs_[0]->repl_dev();
-    auto const committed_idx = dbs_[0]->last_committed_lsn;
-    EXPECT_GT(committed_idx, 0u);
-    auto const expected_peers = repl_dev->is_leader() ? SISL_OPTIONS["replicas"].as< uint32_t >() : 1u;
-    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
-    auto peers = repl_dev->get_replication_status();
-    auto const has_applied_write = [committed_idx](peer_info const& peer) {
-        return peer.last_applied_idx_ >= committed_idx;
-    };
-    while ((peers.size() != expected_peers || !std::all_of(peers.begin(), peers.end(), has_applied_write)) &&
-           std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds{100});
-        peers = repl_dev->get_replication_status();
+    uint64_t write_idx{0};
+    if (replica_num == 0) {
+        // Keep fatal assertions local so the follower is always released at the barrier below.
+        [&] {
+            ASSERT_TRUE(repl_dev->is_leader());
+            ASSERT_TRUE(repl_dev->wait_and_check([&] { return repl_dev->is_ready_for_traffic(); }, timeout_ms));
+            // The listener signals local commit independently of NuRaft's append result.
+            EXPECT_FALSE(repl_dev->raft_server()->get_current_params().track_peers_sm_commit_idx_);
+
+            auto& runner = g_helper->runner();
+            auto const old_qdepth = std::exchange(runner.qdepth_, 1u);
+            auto const block_size = SISL_OPTIONS["block_size"].as< uint32_t >();
+            runner.set_num_tasks(1);
+            runner.set_task([db, block_size] { db->db_write(block_size, block_size); });
+            auto write = runner.execute();
+            runner.qdepth_ = old_qdepth;
+            ASSERT_TRUE(repl_dev->wait_and_check([&] { return write.isReady(); }, timeout_ms))
+                << "Write did not complete while the follower was paused";
+            ASSERT_TRUE(std::move(write).getTry().hasValue());
+            write_idx = db->db_last_committed_lsn();
+            ASSERT_GT(write_idx, 0u);
+            EXPECT_TRUE(wait_for_follower([&](peer_info const& peer) {
+                return peer.replication_idx_ >= write_idx && peer.last_applied_idx_ > 0 &&
+                    peer.last_applied_idx_ < write_idx;
+            })) << "Follower should replicate the write without applying it";
+        }();
     }
 
-    EXPECT_EQ(peers.size(), expected_peers);
-    for (auto const& peer : peers) {
-        EXPECT_TRUE(has_applied_write(peer)) << "peer=" << boost::uuids::to_string(peer.id_)
-                                            << " applied=" << peer.last_applied_idx_ << " expected at least "
-                                            << committed_idx;
+    // Keep the follower paused until the leader has checked the lagging status.
+    g_helper->sync_for_test_start();
+    if (replica_num == follower) {
+        auto const peers = repl_dev->get_replication_status();
+        EXPECT_EQ(peers.size(), 1u);
+        if (!peers.empty()) {
+            EXPECT_EQ(peers.front().id_, follower_id);
+            EXPECT_EQ(peers.front().last_applied_idx_, paused_idx);
+        }
+        repl_dev->resume_state_machine();
+    } else if (replica_num == 0 && write_idx != 0) {
+        EXPECT_TRUE(wait_for_follower([&](peer_info const& peer) { return peer.last_applied_idx_ >= write_idx; }))
+            << "Follower should report catch-up without another write";
     }
     g_helper->sync_for_cleanup_start();
 }
