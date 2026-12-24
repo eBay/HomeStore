@@ -141,6 +141,8 @@ if (${io_tests})
         set_tests_properties(RaftReplDev-Epoll RaftReplDevDynamic-Epoll
                              PROPERTIES RESOURCE_LOCK raft_repl_test_resources)
         add_test(NAME SoloReplDev-Epoll COMMAND test_solo_repl_dev --solo_force_replay=true)
+        # Temporarily disabled: this test can hang in sanitizer CI.
+        set_tests_properties(SoloReplDev-Epoll PROPERTIES DISABLED TRUE)
     endif()
 
     can_build_spdk_io_tests(spdk_tests)

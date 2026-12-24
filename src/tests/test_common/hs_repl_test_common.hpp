@@ -72,6 +72,7 @@ protected:
         uint32_t test_start_count_{0};
         uint32_t verify_start_count_{0};
         uint32_t cleanup_start_count_{0};
+        uint32_t failed_followers_{0};
         uint64_t test_dataset_size_{0};
 
         void sync_for_member_start(uint32_t num_members = 0) {
@@ -365,6 +366,21 @@ public:
     void sync_for_test_start(uint32_t num_members = 0) { ipc_data_->sync_for_test_start(num_members); }
     void sync_for_verify_start(uint32_t num_members = 0) { ipc_data_->sync_for_verify_start(num_members); }
     void sync_for_cleanup_start(uint32_t num_members = 0) { ipc_data_->sync_for_cleanup_start(num_members); }
+
+    void sync_for_cleanup_and_check_followers() {
+        // Followers are detached, so CTest only observes assertions made by replica 0.
+        if (replica_num_ != 0 && ::testing::Test::HasFailure()) {
+            exclusive_replica([this] { ++ipc_data_->failed_followers_; });
+        }
+        sync_for_cleanup_start();
+        if (replica_num_ == 0) {
+            exclusive_replica([this] {
+                EXPECT_EQ(ipc_data_->failed_followers_, 0u) << "Follower replicas reported test failures";
+                ipc_data_->failed_followers_ = 0;
+            });
+        }
+    }
+
     void sync_dataset_size(uint64_t dataset_size) { ipc_data_->test_dataset_size_ = dataset_size; }
     uint64_t dataset_size() const { return ipc_data_->test_dataset_size_; }
 

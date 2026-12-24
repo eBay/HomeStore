@@ -98,6 +98,8 @@ struct peer_info {
     uint32_t priority_ = 0;
     // Whether the peer can vote. If a peer is learner, this will be false. Hide the raft details.
     bool can_vote = true;
+    // Last log index applied to the peer's state machine. Remote samples are best effort; 0 means no known index.
+    uint64_t last_applied_idx_ = 0;
 };
 
 struct replica_member_info {
