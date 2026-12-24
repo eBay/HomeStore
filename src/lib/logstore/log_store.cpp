@@ -74,8 +74,8 @@ logstore_seq_num_t home_log_store::write_async(logstore_seq_num_t seq_num, const
     auto* req = logstore_req::make(this, seq_num, b);
     req->cookie = cookie;
 
-    auto ret = write_async(req, [cb](logstore_req* req, logdev_key written_lkey) {
-        if (cb) { cb(req->seq_num, req->data, written_lkey, req->cookie); }
+    auto ret = write_async(req, [cb](logstore_req* req, logdev_key written_lkey, std::error_condition status) {
+        if (cb) { cb(req->seq_num, req->data, written_lkey, status, req->cookie); }
         logstore_req::free(req);
     });
     decr_pending_request_num();
@@ -109,6 +109,9 @@ logstore_seq_num_t home_log_store::write_and_flush(logstore_seq_num_t seq_num, c
     if (seq_num > m_next_lsn.load(std::memory_order_relaxed)) m_next_lsn.store(seq_num + 1, std::memory_order_relaxed);
     auto ret = write_async(seq_num, b, nullptr /* cookie */, nullptr /* cb */);
     m_logdev->flush_under_guard();
+    // With no callback, nothing else would report a failed write. Ask its record, not flush(): flush() answers for
+    // everything pending in the logdev, other writes included.
+    if (!m_records.status(seq_num).is_completed) { ret = -1; }
     decr_pending_request_num();
     return ret;
 }
@@ -381,9 +384,9 @@ logstore_seq_num_t home_log_store::get_contiguous_completed_seq_num(logstore_seq
 bool home_log_store::flush(logstore_seq_num_t upto_lsn) {
     if (is_stopping()) return false;
     incr_pending_request_num();
-    m_logdev->flush_under_guard();
+    bool const success = m_logdev->flush_under_guard();
     decr_pending_request_num();
-    return true;
+    return success;
 }
 
 bool home_log_store::rollback(logstore_seq_num_t to_lsn) {
@@ -411,6 +414,18 @@ bool home_log_store::rollback(logstore_seq_num_t to_lsn) {
         {
             std::unique_lock lg = m_logdev->flush_guard();
             if (m_tail_lsn + 1 < m_next_lsn.load()) {
+                // Once the log dev has failed a journal write, these writes can never complete (see LogDev::flush()),
+                // and waiting for them would never end. Give up after one flush (do_flush is still set from the pass
+                // that ran it), so the writes it reaches fail through their callbacks first.
+                if (do_flush && m_logdev->flush_failed()) {
+                    THIS_LOGSTORE_LOG(ERROR,
+                                      "Rollback to {} failed: the log dev failed a journal write, so lsns {} to {} can "
+                                      "never be written",
+                                      to_lsn, m_tail_lsn.load(std::memory_order_relaxed) + 1,
+                                      m_next_lsn.load(std::memory_order_relaxed) - 1);
+                    decr_pending_request_num();
+                    return false;
+                }
                 // We should flush any outstanding writes before we proceed with rollback
                 THIS_LOGSTORE_LOG(INFO,
                                   "Rollback is issued while while there are some oustanding writes, tail_lsn={}, "
