@@ -17,6 +17,7 @@
 
 #include <vector>
 #include <atomic>
+#include <mutex>
 #include <homestore/index/index_internal.hpp>
 #include <homestore/btree/btree.ipp>
 #include <homestore/superblk_handler.hpp>
@@ -36,7 +37,12 @@ class IndexTable : public IndexTableBase, public Btree< K, V > {
 private:
     superblk< index_table_sb > m_sb;
     shared< MetaIndexBuffer > m_sb_buffer;
+    // Serializes runtime root changes, the post-CP superblock refresh in update_sb() and destroy(). Recovery is
+    // single-threaded and changes m_sb without it.
+    std::mutex m_sb_mtx;
     static constexpr uint32_t INVALID_ORDINAL = std::numeric_limits< uint32_t >::max();
+    // Same as m_sb->ordinal. Kept separately because nodes can be read after destroy() released the superblock.
+    uint32_t m_ordinal{INVALID_ORDINAL};
 
     // graceful shutdown
 private:
@@ -79,6 +85,7 @@ public:
         m_sb->max_size_bytes = max_size_bytes;
         m_sb->pdev_id = pdev_id;
         m_sb->ordinal = ord_num;
+        m_ordinal = ord_num;
         m_sb->uuid = uuid;
         m_sb->parent_uuid = parent_uuid;
         m_sb->user_sb_size = user_sb_size;
@@ -93,6 +100,7 @@ public:
     }
 
     IndexTable(superblk< index_table_sb >&& sb, const BtreeConfig& cfg) : Btree< K, V >{cfg}, m_sb{std::move(sb)} {
+        m_ordinal = m_sb->ordinal;
         m_sb_buffer = std::make_shared< MetaIndexBuffer >(m_sb);
 
         // After recovery, we see that root node is empty, which means that after btree is created, we crashed.
@@ -151,15 +159,20 @@ public:
         // reactors, so if destroy() is invoked on a worker reactor, suspending here yields that reactor back
         // to its iomgr loop to service the flush -- a blocking wait would deadlock (parked reactor can't flush).
         std::ignore = co_await cp_mgr().trigger_cp_flush(true /* force */);
-        m_sb.destroy();
-        m_sb_buffer->m_valid = false;
+        {
+            std::lock_guard lg{m_sb_mtx}; // update_sb() must not use m_sb while it is being destroyed
+            m_sb_buffer->m_valid = false;
+            m_sb.destroy();
+        }
         decr_pending_request_num();
         co_return btree_status_t::success;
     }
 
     uuid_t uuid() const override { return m_sb->uuid; }
-    uint32_t ordinal() const override { return m_sb->ordinal; }
+    uint32_t ordinal() const override { return m_ordinal; }
     uint64_t used_size() const override { return m_sb->index_size; }
+    // Callers that change the superblock must write() it themselves. The index only writes it when a CP flushes a
+    // root change of this table, or changes its node counters or depth.
     superblk< index_table_sb >& mutable_super_blk() { return m_sb; }
     const superblk< index_table_sb >& mutable_super_blk() const { return m_sb; }
     std::string btree_store_type() const override { return "INDEX_BTREE"; }
@@ -454,6 +467,7 @@ protected:
     btree_status_t read_node_impl(bnodeid_t id, BtreeNodePtr& node) const override {
         try {
             wb_cache().read_buf(id, node, [this](const IndexBufferPtr& idx_buf) mutable -> BtreeNodePtr {
+                idx_buf->m_index_ordinal = m_ordinal;
                 bool is_leaf = BtreeNode::identify_leaf_node(idx_buf->raw_buffer());
                 BtreeNode* n = this->init_node(idx_buf->raw_buffer(), idx_buf->blkid().to_integer(),
                                                false /* init_buf */, is_leaf);
@@ -479,6 +493,12 @@ protected:
     btree_status_t on_root_changed(BtreeNodePtr const& new_root, void* context) override {
         // todo: if(m_sb->root_node == new_root->node_id() && m_sb->root_link_version == new_root->link_version()){
         // return btree_status_t::success;}
+        std::lock_guard lg{m_sb_mtx};
+        // Check for a CP mismatch before changing m_sb: the caller frees new_root on failure, and m_sb must not keep it
+        if (m_sb_buffer->m_dirtied_cp_id > reinterpret_cast< CPContext* >(context)->id()) {
+            LOGTRACEMOD(wbcache, "CP mismatch error - discard transact for meta node");
+            return btree_status_t::cp_mismatch;
+        }
         LOGTRACEMOD(wbcache, "root changed for index old_root={} new_root={}", m_sb->root_node, new_root->node_id());
         m_sb->root_node = new_root->node_id();
         m_sb->root_link_version = new_root->link_version();
@@ -487,10 +507,10 @@ protected:
         m_sb->total_leaf_nodes = this->m_total_leaf_nodes;
         std::tie(m_sb->total_interior_nodes, m_sb->total_leaf_nodes) = this->get_num_nodes();
 
-        if (!wb_cache().refresh_meta_buf(m_sb_buffer, reinterpret_cast< CPContext* >(context))) {
-            LOGTRACEMOD(wbcache, "CP mismatch error - discard transact for meta node");
-            return btree_status_t::cp_mismatch;
-        }
+        // Can't fail: refresh_meta_buf() fails on the CP mismatch checked above, and m_sb_buffer only changes under
+        // m_sb_mtx. Returning cp_mismatch here would leave m_sb pointing at a root that the caller frees.
+        bool const refreshed = wb_cache().refresh_meta_buf(m_sb_buffer, reinterpret_cast< CPContext* >(context));
+        BT_REL_ASSERT(refreshed, "refresh_meta_buf failed after the CP mismatch check passed");
 
         auto& root_buf = static_cast< IndexBtreeNode* >(new_root.get())->m_idx_buf;
         wb_cache().transact_bufs(ordinal(), m_sb_buffer, root_buf, {}, {}, reinterpret_cast< CPContext* >(context));
@@ -498,13 +518,26 @@ protected:
     }
 
     void update_sb() override {
+        // Held across the write so that destroy() can't remove the superblock under it
+        std::lock_guard lg{m_sb_mtx};
         if (!this->m_sb_buffer || !this->m_sb_buffer->m_valid) {
             LOGERROR("Attempting to update superblk when it is already invalid");
             return;
         }
-        m_sb->total_interior_nodes = this->m_total_interior_nodes;
-        m_sb->total_leaf_nodes = this->m_total_leaf_nodes;
-        m_sb->btree_depth = this->m_btree_depth;
+        // A dirty meta buffer means a CP that is not flushed yet changed the root in m_sb. That root must reach
+        // disk only through that CP's meta buffer, after the CP wrote its nodes.
+        if (!this->m_sb_buffer->is_clean()) { return; }
+        uint64_t const interior = this->m_total_interior_nodes;
+        uint64_t const leaf = this->m_total_leaf_nodes;
+        uint8_t const depth = this->m_btree_depth;
+        // The refresh only persists these; skip the write when a CP changed none of them (e.g. value updates only)
+        if ((m_sb->total_interior_nodes == interior) && (m_sb->total_leaf_nodes == leaf) &&
+            (m_sb->btree_depth == depth)) {
+            return;
+        }
+        m_sb->total_interior_nodes = interior;
+        m_sb->total_leaf_nodes = leaf;
+        m_sb->btree_depth = depth;
         m_sb.write();
     }
 
