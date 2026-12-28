@@ -523,6 +523,7 @@ public:
                 return;
             }
         }
+        deref_remove_prefix(get_suffix_entry_c(idx)->prefix_slot); // Release the old prefix, the entry gets a new one
         write_suffix(idx, add_prefix(key, val), key, val);
         this->inc_gen();
 
