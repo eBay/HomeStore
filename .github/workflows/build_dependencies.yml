@@ -180,6 +180,14 @@ jobs:
     - name: Retrieve Dependencies
       uses: actions/checkout@v4
       with:
+        repository: eBay/sisl
+        path: import/sisl
+        ref: dev/v14.x
+      if: ${{ steps.restore-cache.outputs.cache-hit != 'true' }}
+
+    - name: Retrieve Dependencies
+      uses: actions/checkout@v4
+      with:
         repository: eBay/iomanager
         path: import/iomgr
         ref: dev/v13.x
@@ -209,6 +217,14 @@ jobs:
         conan export --user oss --channel ${{ inputs.conan-channel }}
         popd
       if: ${{ inputs.testing == 'True' || steps.restore-cache.outputs.cache-hit != 'true' }}
+
+    - name: Prepare Sisl Recipe
+      run: |
+        pushd import/sisl
+        ./prepare_v2.sh
+        conan export --user oss --channel ${{ inputs.conan-channel }}
+        popd
+      if: ${{ steps.restore-cache.outputs.cache-hit != 'true' }}
 
     - name: Build Cache
       run: |
