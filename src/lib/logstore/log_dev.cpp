@@ -135,7 +135,15 @@ LogDev::~LogDev() {
 }
 
 void LogDev::stop() {
-    start_stopping();
+    {
+        std::lock_guard lock{m_flush_request_mtx};
+        start_stopping();
+    }
+    {
+        std::unique_lock lock{m_flush_retry_state->mutex};
+        m_flush_retry_state->logdev = nullptr;
+        m_flush_retry_state->cv.wait(lock, [this] { return m_flush_retry_state->active == 0; });
+    }
     while (true) {
         if (!get_pending_request_num()) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(1000));
@@ -454,12 +462,34 @@ bool LogDev::can_flush_in_this_thread() {
     return (!HS_DYNAMIC_CONFIG(logstore.flush_only_in_dedicated_thread) && iomanager.am_i_worker_reactor());
 }
 
-bool LogDev::flush_if_necessary(int64_t threshold_size) {
-    if (is_stopping()) return false;
-    incr_pending_request_num();
+void LogDev::FlushRetryState::run(int64_t threshold_size, bool force) {
+    LogDev* dev;
+    {
+        std::lock_guard lock{mutex};
+        if (!logdev) return;
+        dev = logdev;
+        ++active;
+    }
+    struct ActiveRequest {
+        FlushRetryState& state;
+        ~ActiveRequest() {
+            std::lock_guard lock{state.mutex};
+            if (--state.active == 0) state.cv.notify_all();
+        }
+    } request{*this};
+    dev->flush_if_necessary(threshold_size, force);
+}
+
+bool LogDev::flush_if_necessary(int64_t threshold_size, bool force) {
+    {
+        std::lock_guard lock{m_flush_request_mtx};
+        if (is_stopping()) return false;
+        incr_pending_request_num();
+    }
     if (!can_flush_in_this_thread()) {
-        iomanager.run_on_forget(logstore_service().flush_reactor(),
-                                [this, threshold_size]() { flush_if_necessary(threshold_size); });
+        iomanager.run_on_forget(
+            logstore_service().flush_reactor(),
+            [state = m_flush_retry_state, threshold_size, force]() { state->run(threshold_size, force); });
         decr_pending_request_num();
         return false;
     }
@@ -473,11 +503,28 @@ bool LogDev::flush_if_necessary(int64_t threshold_size) {
     bool const flush_by_size = (pending_sz >= threshold_size);
     bool const flush_by_time =
         !flush_by_size && pending_sz && (elapsed_time > HS_DYNAMIC_CONFIG(logstore.max_time_between_flush_us));
-    if (flush_by_size || flush_by_time) {
+    if (force || flush_by_size || flush_by_time) {
         std::unique_lock lck(m_flush_mtx, std::try_to_lock);
         if (lck.owns_lock()) {
             decr_pending_request_num();
             return flush();
+        }
+        // The competing flush may not include this write, and can reset the clock before the retry.
+        auto retry = [state = m_flush_retry_state, threshold_size]() { state->run(threshold_size, true); };
+        auto* const reactor = logstore_service().flush_reactor();
+        if (iomanager.this_reactor() == reactor) {
+            // Same-reactor messages run inline, so bounce through a worker instead of recursing.
+            iomanager.run_on_forget(iomgr::reactor_regex::random_worker,
+                                    [state = m_flush_retry_state, reactor, retry = std::move(retry)]() mutable {
+                                        std::lock_guard lock{state->mutex};
+                                        if (!state->logdev) return;
+                                        iomanager.run_on_forget(reactor, std::move(retry));
+#ifdef _PRERELEASE
+                                        ++state->retries_enqueued;
+#endif
+                                    });
+        } else {
+            iomanager.run_on_forget(reactor, std::move(retry));
         }
     }
     decr_pending_request_num();
@@ -497,6 +544,17 @@ bool LogDev::flush_under_guard() {
 
     return flush();
 }
+
+#ifdef _PRERELEASE
+uint64_t LogDev::test_retry_enqueued_count() const {
+    std::lock_guard lock{m_flush_retry_state->mutex};
+    return m_flush_retry_state->retries_enqueued;
+}
+
+void LogDev::test_touch_last_flush_time() {
+    if (iomgr_flip::instance()->test_flip("test_touch_last_flush_time")) { m_last_flush_time = Clock::now(); }
+}
+#endif
 
 bool LogDev::flush() {
     if (!is_ready()) {
