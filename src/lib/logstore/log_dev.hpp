@@ -16,6 +16,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -587,6 +588,12 @@ public:
         return HS_DYNAMIC_CONFIG(logstore.flush_threshold_size) - sizeof(log_group_header);
     }
 
+#ifdef _PRERELEASE
+    std::unique_lock< std::mutex > test_acquire_flush_mtx() { return std::unique_lock(m_flush_mtx); }
+    void test_touch_last_flush_time();
+    uint64_t test_retry_enqueued_count() const;
+#endif
+
     LogDev(logdev_id_t logdev_id,
            flush_mode_t flush_mode = static_cast< flush_mode_t >(HS_DYNAMIC_CONFIG(logstore.flush_mode)),
            uuid_t pid = boost::uuids::nil_uuid());
@@ -657,9 +664,10 @@ public:
     /// redirect the flush to a flush thread and run there.
     ///
     /// @param threshold_size [Optional]: Size in bytes after which it will flush, if set to -1, will use default size
+    /// @param force Preserve a previous flush decision when retrying after lock contention.
     ///
     /// @return bool : True if it has flushed the data, false otherwise
-    bool flush_if_necessary(int64_t threshold_size = -1);
+    bool flush_if_necessary(int64_t threshold_size = -1, bool force = false);
 
     /// @brief : Look at all logstore and find out the safest point upto which it can truncate and truncate them.
     ///
@@ -778,6 +786,18 @@ private:
     bool can_flush_in_this_thread();
 
 private:
+    struct FlushRetryState {
+        explicit FlushRetryState(LogDev* dev) : logdev{dev} {}
+        void run(int64_t threshold_size, bool force);
+        std::mutex mutex;
+        std::condition_variable cv;
+        LogDev* logdev;
+        uint64_t active{0};
+#ifdef _PRERELEASE
+        uint64_t retries_enqueued{0};
+#endif
+    };
+
     std::unique_ptr< sisl::StreamTracker< log_record > > m_log_records; // Container stores all in-memory log records
     std::atomic< logid_t > m_log_idx{0};                                // Generator of log idx
     std::atomic< int64_t > m_pending_flush_size{0};                     // How much flushable logs are pending
@@ -834,6 +854,8 @@ private:
     // graceful shutdown related fields
     std::atomic_bool m_stopping{false};
     mutable std::atomic_uint64_t pending_request_num{0};
+    std::mutex m_flush_request_mtx;
+    std::shared_ptr< FlushRetryState > m_flush_retry_state{std::make_shared< FlushRetryState >(this)};
 
     bool is_stopping() const { return m_stopping.load(); }
     void start_stopping() { m_stopping = true; }

@@ -85,6 +85,14 @@ repl_req_ptr_t RaftStateMachine::localize_journal_entry_prepare(nuraft::log_entr
     repl_key const rkey{
         .server_id = jentry->server_id, .term = lentry.get_term(), .dsn = jentry->dsn, .traceID = jentry->traceID};
 
+    // A duplicate append can race with commit after the request is flushed. Rebinding its journal buffer here would
+    // invalidate the header and key being read by the commit thread.
+    if (auto existing_rreq = m_rd.repl_key_to_req(rkey);
+        existing_rreq && existing_rreq->has_state(repl_req_state_t::LOG_FLUSHED)) {
+        RD_LOGT(rkey.traceID, "Repl_key=[{}] already flushed, skip duplicate prepare", rkey.to_string());
+        return existing_rreq;
+    }
+
     // Create a new rreq (or) Pull rreq from the map given the repl_key, header and key. Any new rreq will
     // allocate the blks (in case of large data). We will use the new blkid and transform the current journal entry's
     // blkid with this new one

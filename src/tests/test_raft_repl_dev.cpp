@@ -13,6 +13,8 @@
  *
  *********************************************************************************/
 #include <array>
+#include <cstring>
+#include <new>
 #include "test_common/raft_repl_test_base.hpp"
 
 class RaftAppendBatchTest : public testing::Test {
@@ -111,6 +113,49 @@ TEST_F(RaftAppendBatchTest, KeepSafeBatch) {
     EXPECT_EQ(RaftReplDev::get_safe_append_batch_size(
                   make_raft_entries({nuraft::log_val_type::conf, nuraft::log_val_type::conf})),
               2);
+}
+
+TEST_F(RaftReplDevTest, DuplicateFlushedLogKeepsJournalBuffer) {
+    g_helper->sync_for_test_start();
+    auto rdev = std::dynamic_pointer_cast< RaftReplDev >(pick_one_db()->device());
+    ASSERT_NE(rdev, nullptr);
+
+    constexpr uint64_t term{42};
+    repl_key const rkey{.server_id = -12345, .term = term, .dsn = 12345, .traceID = 12345};
+    auto make_entry = [&]() {
+        auto buf = nuraft::buffer::alloc(sizeof(repl_journal_entry) + 2 * sizeof(uint64_t));
+        auto* journal = new (buf->data_begin()) repl_journal_entry{};
+        journal->code = journal_type_t::HS_DATA_INLINED;
+        journal->server_id = rkey.server_id;
+        journal->dsn = rkey.dsn;
+        journal->traceID = rkey.traceID;
+        journal->user_header_size = sizeof(uint64_t);
+        journal->key_size = sizeof(uint64_t);
+        journal->value_size = 0;
+        uint64_t const fields[2]{17, 23};
+        std::memcpy(buf->data_begin() + sizeof(repl_journal_entry), fields, sizeof(fields));
+        return nuraft::cs_new< nuraft::log_entry >(term, buf, nuraft::log_val_type::app_log, 0, false, 0, false);
+    };
+
+    auto first = make_entry();
+    auto rreq = rdev->m_state_machine->localize_journal_entry_prepare(*first, 1);
+    ASSERT_NE(rreq, nullptr);
+
+    auto unflushed = make_entry();
+    EXPECT_EQ(rdev->m_state_machine->localize_journal_entry_prepare(*unflushed, 1), rreq);
+    EXPECT_EQ(rreq->raft_journal_buf().get(), unflushed->get_buf_ptr().get());
+
+    rreq->add_state(repl_req_state_t::LOG_FLUSHED);
+    auto const* header = rreq->header().cbytes();
+    auto const* key = rreq->key().cbytes();
+    auto duplicate = make_entry();
+    EXPECT_EQ(rdev->m_state_machine->localize_journal_entry_prepare(*duplicate, 1), rreq);
+    EXPECT_EQ(rreq->raft_journal_buf().get(), unflushed->get_buf_ptr().get());
+    EXPECT_EQ(rreq->header().cbytes(), header);
+    EXPECT_EQ(rreq->key().cbytes(), key);
+
+    rdev->m_repl_key_req_map.erase(rkey);
+    g_helper->sync_for_cleanup_start();
 }
 
 TEST_F(RaftReplDevTest, Write_Duplicated_Data) {
